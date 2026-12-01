@@ -13,6 +13,9 @@ from vllm.entrypoints.openai.completion.protocol import (
     CompletionStreamResponse,
 )
 from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
+from vllm.entrypoints.serve.control_vector.api_router import (
+    apply_control_vector_header,
+)
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.utils.api_utils import (
     json_or_sse_responses,
@@ -53,6 +56,9 @@ async def create_completion(request: CompletionRequest, raw_request: Request):
     handler = completion(raw_request)
     if handler is None:
         raise NotImplementedError("The model does not support Completions API")
+
+    if (cv_err := apply_control_vector_header(request, raw_request)) is not None:
+        return cv_err
 
     generator = await handler.create_completion(request, raw_request)
 

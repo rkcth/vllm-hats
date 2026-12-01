@@ -8,6 +8,7 @@ from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from vllm.control_vector.loader import (
+    K_CVEC_MAX_STACK,
     K_CVEC_MAX_STRENGTH,
     K_CVEC_UPLOAD_MAX_BYTES,
     CvecMode,
@@ -16,6 +17,68 @@ from vllm.control_vector.loader import (
 from vllm.control_vector.state import ControlVectorRegistry
 
 router = APIRouter(tags=["control-vectors"])
+
+CONTROL_VECTOR_HEADER = "x-control-vector"
+
+
+def parse_control_vector_header(raw_value: str) -> bool | str | list[str]:
+    """Parse Radiance-compatible `X-Control-Vector` HTTP header value.
+
+    - `"true"` / `"1"` (case-insensitive, trimmed) -> `True`
+    - `"false"` / `"0"` (case-insensitive, trimmed) -> `False`
+    - Single slot name -> `"<name>"`
+    - Comma-separated list of up to 3 trimmed names -> `list[str]`
+    - Empty value, empty comma-separated item, or >3 items -> raises `ValueError`.
+    """
+    val = raw_value.strip()
+    if not val:
+        raise ValueError("X-Control-Vector header must not be empty")
+    low = val.lower()
+    if low in ("true", "1"):
+        return True
+    if low in ("false", "0"):
+        return False
+    if "," in val:
+        parts = [p.strip() for p in val.split(",")]
+        if any(not p for p in parts):
+            raise ValueError(
+                "X-Control-Vector header contains an empty item in comma-separated list"
+            )
+        if len(parts) > K_CVEC_MAX_STACK:
+            raise ValueError(
+                f"X-Control-Vector header accepts at most {K_CVEC_MAX_STACK} "
+                f"comma-separated slot names, got {len(parts)}"
+            )
+        return parts
+    return val
+
+
+def apply_control_vector_header(request: object, raw_request: Request) -> JSONResponse | None:
+    """Populate `request.control_vector` from `X-Control-Vector` header when body omitted/null.
+
+    Returns a 400 `JSONResponse` on malformed header, or `None` on success / no-op.
+    """
+    if getattr(request, "control_vector", None) is not None:
+        return None
+    hdr = raw_request.headers.get(CONTROL_VECTOR_HEADER)
+    if hdr is None:
+        return None
+    try:
+        parsed = parse_control_vector_header(hdr)
+    except ValueError as exc:
+        return JSONResponse(
+            content={
+                "error": {
+                    "message": str(exc),
+                    "type": "invalid_request_error",
+                    "param": "X-Control-Vector",
+                    "code": 400,
+                }
+            },
+            status_code=400,
+        )
+    request.control_vector = parsed  # type: ignore[attr-defined]
+    return None
 
 
 def _get_registry(request: Request) -> ControlVectorRegistry | None:

@@ -15,6 +15,9 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionStreamResponse,
 )
 from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
+from vllm.entrypoints.serve.control_vector.api_router import (
+    apply_control_vector_header,
+)
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.utils.api_utils import (
     json_or_sse_responses,
@@ -60,6 +63,9 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
     handler = chat(raw_request)
     if handler is None:
         raise NotImplementedError("The model does not support Chat Completions API")
+
+    if (cv_err := apply_control_vector_header(request, raw_request)) is not None:
+        return cv_err
 
     generator = await handler.create_chat_completion(request, raw_request)
 
