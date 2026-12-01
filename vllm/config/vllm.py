@@ -48,6 +48,7 @@ from .kv_events import KVEventsConfig
 from .kv_transfer import KVCacheAccess, KVTransferConfig, hisparse_host_pool_gib
 from .load import LoadConfig
 from .logging import LoggingConfig
+from .control_vector import ControlVectorConfig
 from .lora import LoRAConfig
 from .mamba import MambaBackendEnum, MambaConfig
 from .model import ModelConfig
@@ -478,6 +479,8 @@ class VllmConfig:
     """Kernel configuration."""
     lora_config: LoRAConfig | None = None
     """LoRA configuration."""
+    control_vector_config: ControlVectorConfig | None = None
+    """CAST v3+ and conditional projection control-vector configuration."""
     speculative_config: SpeculativeConfig | None = None
     """Speculative decoding configuration."""
     num_hash_lookahead_tokens: int = Field(default=0, init=False)

@@ -1,0 +1,1213 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Loader for Radiance `.control-vector.gguf` + `.json` sidecars.
+
+Exact schema and normalization parity with Radiance `core/cvec.{h,cpp}`
+(including commit `65d3d0c1` Generic Conditional Projection and CAST v3+
+Rank-R OOD abstention, steering geometries, and Commit-Only Leaky-PID gates).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+from .gguf_reader import GGML_TYPE_F16, GGML_TYPE_F32, GgufFile
+
+K_CVEC_UPLOAD_MAX_BYTES = 32 << 20
+K_CVEC_MAX_STRENGTH = 16.0
+K_CVEC_MAX_SLOTS = 64
+K_CVEC_MAX_STACK = 3
+K_CAST_MAX_SEQ_SLOTS = 256
+K_CAST_MAX_ROUTES = 16
+K_CAST_MAX_EXPERTS = 16
+K_CAST_MAX_TOKEN_GATES = 4
+K_CAST_MAX_OOD_RANK = 128
+
+INJECT_ADDITIVE = 0
+INJECT_NORM_PRESERVING = 1
+INJECT_CLAMPED_NORM_PRESERVING = 2
+
+_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_RESERVED_NAMES = frozenset({"true", "false", "on", "off"})
+
+
+class CvecMode(str, Enum):
+    PROJECT = "project"
+    ADD = "add"
+    CAST = "cast"
+
+
+def control_vector_name_ok(name: str) -> bool:
+    return bool(_NAME_RE.match(name)) and name.lower() not in _RESERVED_NAMES
+
+
+def parse_inject_mode(val: Any) -> int:
+    if isinstance(val, int) and not isinstance(val, bool):
+        if 0 <= val <= 2:
+            return int(val)
+        raise ValueError(f"inject_mode int must be 0..2, got {val}")
+    if isinstance(val, str):
+        mapping = {
+            "additive": INJECT_ADDITIVE,
+            "norm_preserving": INJECT_NORM_PRESERVING,
+            "clamped_norm_preserving": INJECT_CLAMPED_NORM_PRESERVING,
+        }
+        if val in mapping:
+            return mapping[val]
+    raise ValueError(
+        f"invalid inject_mode {val!r}: expected 'additive', 'norm_preserving', "
+        "'clamped_norm_preserving', or 0..2"
+    )
+
+
+def cast_ood_rank_to_bucket(rank: int) -> int:
+    """Matches Radiance `cast_ood_code_to_rank(cast_ood_rank_to_code(rank))`."""
+    if rank <= 0:
+        return 0
+    for bucket in (4, 8, 16, 32, 48, 64, 128):
+        if rank <= bucket:
+            return bucket
+    return 128
+
+
+def _fnv1a_bytes(data: bytes, h: int = 1469598103934665603) -> int:
+    mask = 0xFFFFFFFFFFFFFFFF
+    for b in data:
+        h ^= b
+        h = (h * 1099511628211) & mask
+    return h
+
+
+@dataclass
+class CvecTune:
+    """Optional caller overrides for layer range, strength, mode, or conditional gating."""
+
+    first: int | None = None
+    last: int | None = None
+    strength: float | None = None
+    mode: CvecMode | None = None
+    condition_layer: int | None = None
+    condition_threshold: float | None = None
+    condition_invert: bool | None = None
+
+    def empty(self) -> bool:
+        return (
+            self.first is None
+            and self.last is None
+            and self.strength is None
+            and self.mode is None
+            and self.condition_layer is None
+            and self.condition_threshold is None
+            and self.condition_invert is None
+        )
+
+
+@dataclass
+class CastTokenGateConfig:
+    """Commit-only Leaky-PID token gate configuration (K <= 4)."""
+
+    name: str = ""
+    kp: float = 0.0
+    ki: float = 0.0
+    kd: float = 0.0
+    gamma: float = 0.9
+    i_max: float = 4.0
+    u_max: float = 2.0
+    threshold: float = 0.0
+    bias: float = 0.0
+    phase_mask: int = 0x7C
+    expert_idx: int = -1
+    inject_mode: int = INJECT_ADDITIVE
+    target_proj: float = 0.0
+
+
+@dataclass
+class CastBundle:
+    """Loaded CAST v1/v2/v3+ routing, OOD, expert steering, and PID gate tables."""
+
+    router_layer: int
+    n_routes: int
+    n_experts: int  # E_total (includes appended virtual gate experts if gate.dir.<l> used)
+    n_base_experts: int
+    dir_streams: int  # 1 = broadcast [D], >1 = per-stream [hc * D]
+    first: int
+    last: int
+    think_after: int = 24
+    think_ramp_start: int = 24
+    think_ramp_end: int = 24
+    prefill_out_boost: float = 1.0
+    reroute_on_think_close: bool = False
+    per_token_route: bool = False
+    min_margin: float = 0.0
+    soft_margin: float = 0.0
+    top2_min_score: float = 0.0
+    route_names: list[str] = field(default_factory=list)
+    expert_names: list[str] = field(default_factory=list)
+
+    # Core fp32 tensors
+    router_mu: torch.Tensor = field(default_factory=lambda: torch.empty(0))  # [D]
+    router_w: torch.Tensor = field(default_factory=lambda: torch.empty(0))  # [R, D]
+    router_bias: torch.Tensor = field(default_factory=lambda: torch.empty(0))  # [R]
+    compat_mask: list[int] = field(default_factory=list)  # [R] bitmask
+    route_map: torch.Tensor = field(default_factory=lambda: torch.empty(0, dtype=torch.int32))  # [R, 3]
+    # [n_layers, E_total, dir_streams * D] fp32, pre-scaled by `scale`, zero outside [first, last]
+    dir_data: torch.Tensor = field(default_factory=lambda: torch.empty(0))
+
+    # CAST v3+ geometry
+    has_steer_geom: bool = False
+    expert_inject_mode: list[int] = field(default_factory=list)  # [E_total]
+    # [n_layers, E_total, dir_streams] fp32 (empty if !has_steer_geom)
+    target_proj: torch.Tensor | None = None
+
+    # CAST v3+ Rank-R OOD subspace abstention
+    ood_rank: int = 0  # padded bucket rank
+    ood_raw_rank: int = 0
+    ood_max_dist: float = 0.0
+    ood_basis: torch.Tensor | None = None  # [ood_raw_rank, D] fp32
+
+    # CAST v3+ Commit-Only Leaky-PID token gates (K <= 4)
+    post_tool_token: int = -1
+    gates: list[CastTokenGateConfig] = field(default_factory=list)
+    gate_w: torch.Tensor | None = None  # [K, D] fp32
+
+    @property
+    def has_ood(self) -> bool:
+        return self.ood_rank > 0 and self.ood_max_dist > 0.0 and self.ood_basis is not None
+
+    @property
+    def has_gates(self) -> bool:
+        return len(self.gates) > 0 and self.gate_w is not None
+
+    def to(self, device: torch.device | str) -> "CastBundle":
+        dev = torch.device(device)
+        self.router_mu = self.router_mu.to(device=dev, dtype=torch.float32)
+        self.router_w = self.router_w.to(device=dev, dtype=torch.float32)
+        self.router_bias = self.router_bias.to(device=dev, dtype=torch.float32)
+        self.route_map = self.route_map.to(device=dev, dtype=torch.int32)
+        self.dir_data = self.dir_data.to(device=dev, dtype=torch.float32)
+        if self.target_proj is not None:
+            self.target_proj = self.target_proj.to(device=dev, dtype=torch.float32)
+        if self.ood_basis is not None:
+            self.ood_basis = self.ood_basis.to(device=dev, dtype=torch.float32)
+        if self.gate_w is not None:
+            self.gate_w = self.gate_w.to(device=dev, dtype=torch.float32)
+        return self
+
+
+@dataclass
+class ControlVector:
+    """Portable in-memory representation of a Radiance control vector (add / project / cast)."""
+
+    mode: CvecMode
+    n_embd: int
+    n_layers: int
+    first: int
+    last: int
+    user_scale: float
+    path: str = ""
+    arch: str = ""
+    description: str = ""
+
+    # For mode in (PROJECT, ADD):
+    # `dir` is [n_layers, dir_streams * n_embd] fp32, normalized identically to core/cvec.cpp.
+    # `scales` is [n_layers] fp32 (`max_norm * user_scale` inside [first, last], 0 outside).
+    # `norms` is [n_layers] fp32 (`max_norm` for every carried layer, 0 where absent).
+    dir: torch.Tensor = field(default_factory=lambda: torch.empty(0))
+    scales: torch.Tensor = field(default_factory=lambda: torch.empty(0))
+    norms: torch.Tensor = field(default_factory=lambda: torch.empty(0))
+    dir_streams: int = 1
+    n_dirs: int = 0
+
+    # Generic Conditional Projection (commit 65d3d0c1; mode == PROJECT):
+    condition_layer: int = -1
+    condition_threshold: float = 0.0
+    condition_invert: bool = False
+    condition_has_mu: bool = False
+    condition_custom_w: bool = False
+    condition_w: torch.Tensor | None = None  # [n_embd] fp32 unit vector
+    condition_mu: torch.Tensor | None = None  # [n_embd] fp32 mean vector
+
+    # Keep raw un-normalized directions per layer for exact live re-tuning without re-reading disk.
+    raw_directions: dict[int, np.ndarray] = field(default_factory=dict, repr=False)
+    raw_cond_w: np.ndarray | None = field(default=None, repr=False)
+    raw_cond_mu: np.ndarray | None = field(default=None, repr=False)
+
+    # For mode == CAST:
+    cast: CastBundle | None = None
+
+    salt: int = 0
+
+    @property
+    def has_condition(self) -> bool:
+        return (
+            self.mode == CvecMode.PROJECT
+            and self.condition_layer >= 1
+            and self.condition_w is not None
+            and self.condition_w.numel() == self.n_embd
+        )
+
+    @property
+    def has_cast(self) -> bool:
+        return self.mode == CvecMode.CAST and self.cast is not None
+
+    def covers(self, layer: int) -> bool:
+        if self.mode == CvecMode.CAST and self.cast is not None:
+            return self.cast.first <= layer <= self.cast.last
+        return (
+            self.first <= layer <= self.last
+            and 0 <= layer < self.n_layers
+            and float(self.scales[layer].item()) != 0.0
+        )
+
+    def to(self, device: torch.device | str) -> "ControlVector":
+        dev = torch.device(device)
+        if self.dir.numel() > 0:
+            self.dir = self.dir.to(device=dev, dtype=torch.float32)
+        if self.scales.numel() > 0:
+            self.scales = self.scales.to(device=dev, dtype=torch.float32)
+        if self.norms.numel() > 0:
+            self.norms = self.norms.to(device=dev, dtype=torch.float32)
+        if self.condition_w is not None:
+            self.condition_w = self.condition_w.to(device=dev, dtype=torch.float32)
+        if self.condition_mu is not None:
+            self.condition_mu = self.condition_mu.to(device=dev, dtype=torch.float32)
+        if self.cast is not None:
+            self.cast.to(dev)
+        return self
+
+
+def _sidecar_json_path(gguf_path: str | Path) -> Path:
+    p = Path(gguf_path)
+    return p.with_suffix(".json")
+
+
+def _extract_unit_cond_w(arr_1d: np.ndarray, n_embd: int, n_hc: int, what: str) -> torch.Tensor:
+    """Matches core/cvec.cpp `extract_unit` (stream-averaged in f64, unit-normalized)."""
+    if arr_1d.ndim != 1:
+        raise ValueError(f"{what} must be 1D")
+    if arr_1d.shape[0] == n_embd:
+        s_cnt = 1
+    elif n_hc > 1 and arr_1d.shape[0] == n_hc * n_embd:
+        s_cnt = n_hc
+    else:
+        raise ValueError(f"{what} width {arr_1d.shape[0]} != {n_embd} (or {n_hc * n_embd})")
+    views = arr_1d.astype(np.float64).reshape(s_cnt, n_embd)
+    mean_v = views.mean(axis=0)
+    cw_f32 = mean_v.astype(np.float32)
+    nn = float(np.sum(mean_v * mean_v))
+    norm = math.sqrt(nn)
+    if not math.isfinite(norm) or norm <= 0.0:
+        raise ValueError(f"{what} has zero or non-finite norm")
+    inv_n = np.float32(1.0 / norm)
+    cw_f32 = cw_f32 * inv_n
+    if not np.all(np.isfinite(cw_f32)):
+        raise ValueError(f"{what} cannot be normalised")
+    return torch.from_numpy(cw_f32.copy())
+
+
+def _compute_compat_mask(
+    n_routes: int,
+    n_base_experts: int,
+    route_names: list[str],
+    route_map_np: np.ndarray,
+    dir_data_np: np.ndarray,
+    first: int,
+    last: int,
+    top2_min_score: float,
+    explicit_compat: list[list[Any]] | None,
+) -> list[int]:
+    """Exact port of core/cvec.cpp lines 810-869 pairwise Top-2 compatibility bitmask."""
+    compat = [0] * n_routes
+    if explicit_compat is not None:
+        def _resolve(end: Any) -> int:
+            if isinstance(end, int) and not isinstance(end, bool):
+                return end if 0 <= end < n_routes else -1
+            if isinstance(end, str):
+                for idx, rname in enumerate(route_names[:n_routes]):
+                    if rname == end:
+                        return idx
+            return -1
+
+        for pair in explicit_compat:
+            if not isinstance(pair, list) or len(pair) != 2:
+                raise ValueError("cast.top2_compat entries must be 2-element arrays")
+            ra = _resolve(pair[0])
+            rb = _resolve(pair[1])
+            if ra < 0 or rb < 0:
+                raise ValueError(f"cast.top2_compat references unknown route: {pair}")
+            if ra != rb:
+                compat[ra] |= 1 << rb
+                compat[rb] |= 1 << ra
+        return compat
+
+    if top2_min_score > 0.0:
+        # Compute L2^2 across [first..last] for each base expert e in f64
+        sl = dir_data_np[first : last + 1, :n_base_experts, :].astype(np.float64)
+        norm2 = np.sum(sl * sl, axis=(0, 2))  # [E]
+
+        def _out_expert(r: int) -> int:
+            e0, e1, e2 = int(route_map_np[r, 0]), int(route_map_np[r, 1]), int(route_map_np[r, 2])
+            if e0 < 0 and e1 < 0 and e2 < 0:
+                return -1
+            for e in (e2, e1, e0):
+                if 0 <= e < n_base_experts:
+                    return e
+            return -1
+
+        for a in range(n_routes):
+            ea = _out_expert(a)
+            if ea < 0 or norm2[ea] <= 0.0:
+                continue
+            for b in range(a + 1, n_routes):
+                eb = _out_expert(b)
+                if eb < 0 or eb == ea or norm2[eb] <= 0.0:
+                    continue
+                dot = float(np.sum(sl[:, ea, :] * sl[:, eb, :]))
+                cos_ab = dot / math.sqrt(float(norm2[ea]) * float(norm2[eb]))
+                if abs(cos_ab) < 0.22:
+                    compat[a] |= 1 << b
+                    compat[b] |= 1 << a
+    return compat
+
+
+def _compute_salt(cv: ControlVector) -> int:
+    """Compute a deterministic FNV-1a cache partition salt (distinct per mode/params/condition)."""
+    h = _fnv1a_bytes(cv.mode.value.encode("utf-8"))
+    if cv.mode == CvecMode.CAST and cv.cast is not None:
+        c = cv.cast
+        h = _fnv1a_bytes(c.router_mu.cpu().numpy().tobytes(), h)
+        h = _fnv1a_bytes(c.router_w.cpu().numpy().tobytes(), h)
+        h = _fnv1a_bytes(c.router_bias.cpu().numpy().tobytes(), h)
+        h = _fnv1a_bytes(c.dir_data.cpu().numpy().tobytes(), h)
+        h = _fnv1a_bytes(c.route_map.cpu().numpy().tobytes(), h)
+        meta = json.dumps(
+            {
+                "rl": c.router_layer,
+                "ds": c.dir_streams,
+                "ta": c.think_after,
+                "rs": c.think_ramp_start,
+                "re": c.think_ramp_end,
+                "pob": c.prefill_out_boost,
+                "rr": c.reroute_on_think_close,
+                "pt": c.per_token_route,
+                "mm": c.min_margin,
+                "sm": c.soft_margin,
+                "t2": c.top2_min_score,
+                "cm": c.compat_mask,
+                "sg": c.has_steer_geom,
+                "em": c.expert_inject_mode,
+                "ood": [c.ood_rank, c.ood_max_dist],
+                "ptt": c.post_tool_token,
+                "gates": [g.__dict__ for g in c.gates],
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+        h = _fnv1a_bytes(meta, h)
+        if c.ood_basis is not None:
+            h = _fnv1a_bytes(c.ood_basis.cpu().numpy().tobytes(), h)
+        if c.gate_w is not None:
+            h = _fnv1a_bytes(c.gate_w.cpu().numpy().tobytes(), h)
+        return h | 1
+
+    h = _fnv1a_bytes(cv.dir.cpu().numpy().tobytes(), h)
+    h = _fnv1a_bytes(cv.scales.cpu().numpy().tobytes(), h)
+    h = _fnv1a_bytes(str(cv.dir_streams).encode("utf-8"), h)
+    if cv.has_condition:
+        cond_meta = json.dumps(
+            {
+                "layer": cv.condition_layer,
+                "tau": cv.condition_threshold,
+                "inv": cv.condition_invert,
+                "mu": cv.condition_has_mu,
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+        h = _fnv1a_bytes(cond_meta, h)
+        assert cv.condition_w is not None
+        h = _fnv1a_bytes(cv.condition_w.cpu().numpy().tobytes(), h)
+        if cv.condition_has_mu and cv.condition_mu is not None:
+            h = _fnv1a_bytes(cv.condition_mu.cpu().numpy().tobytes(), h)
+    return h | 1
+
+
+def combine_salts(salts: list[int]) -> int:
+    h = 0
+    for s in salts:
+        if s == 0:
+            continue
+        if h == 0:
+            h = s
+        else:
+            h = _fnv1a_bytes(f"{h}:{s}:stack".encode("utf-8")) | 1
+    return h
+
+
+def load_control_vector(
+    gguf_path: str | Path | None = None,
+    *,
+    gguf_bytes: bytes | None = None,
+    sidecar_json: dict[str, Any] | str | Path | None = None,
+    n_embd: int | None = None,
+    n_model_layers: int | None = None,
+    n_hc: int | None = None,
+    arch: str | None = None,
+    tune: CvecTune | None = None,
+    device: torch.device | str = "cpu",
+    label: str | None = None,
+) -> ControlVector:
+    """Load and validate a Radiance `.control-vector.gguf` + `.json` sidecar.
+
+    Zero conversion needed: reads the exact same `.gguf` + `.json` files shipped
+    for Radiance (`mode`: `"project"`, `"add"`, or `"cast"` v1/v2/v3+).
+
+    If `n_embd`, `n_model_layers`, or `n_hc` are omitted, they are inferred
+    automatically from the GGUF tensors and JSON sidecar.
+    """
+    if gguf_path is None and gguf_bytes is None:
+        raise ValueError("Either gguf_path or gguf_bytes must be provided")
+
+    if gguf_bytes is not None:
+        lbl = label or (str(gguf_path) if gguf_path else "<memory>")
+        gf = GgufFile.from_bytes(gguf_bytes, label=lbl)
+    else:
+        assert gguf_path is not None
+        lbl = label or str(gguf_path)
+        gf = GgufFile.open(gguf_path)
+
+    # Load JSON sidecar (explicit dict/path, or auto-discovered `<stem>.json`).
+    pj: dict[str, Any] = {}
+    if isinstance(sidecar_json, dict):
+        pj = sidecar_json
+    elif isinstance(sidecar_json, (str, Path)):
+        pj = json.loads(Path(sidecar_json).read_text(encoding="utf-8"))
+    elif gguf_path is not None:
+        auto_json = _sidecar_json_path(gguf_path)
+        if auto_json.is_file():
+            pj = json.loads(auto_json.read_text(encoding="utf-8"))
+
+    # Validate GGUF header metadata.
+    gen_arch = gf.get_str("general.architecture")
+    if gen_arch != "controlvector":
+        raise ValueError(
+            f"control vector {lbl}: general.architecture is {gen_arch!r}, expected 'controlvector'"
+        )
+    model_hint = gf.get_str("controlvector.model_hint") or pj.get("arch", "")
+    if arch and model_hint and model_hint != arch:
+        raise ValueError(
+            f"control vector {lbl}: architecture mismatch (file={model_hint!r}, model={arch!r})"
+        )
+
+    # Parse mode.
+    raw_mode = pj.get("mode", "project")
+    try:
+        mode = CvecMode(raw_mode)
+    except ValueError as exc:
+        raise ValueError(
+            f"control vector {lbl}: unsupported mode {raw_mode!r}; expected 'project', 'add', or 'cast'"
+        ) from exc
+
+    tune = tune or CvecTune()
+
+    # Infer hc_streams / n_embd / n_model_layers if caller did not supply them.
+    inferred_hc = n_hc if n_hc is not None else int(pj.get("hc_streams", 1))
+    hc_max = max(1, int(inferred_hc))
+
+    if mode == CvecMode.CAST:
+        return _load_cast(
+            gf=gf,
+            pj=pj,
+            lbl=lbl,
+            n_embd=n_embd,
+            n_model_layers=n_model_layers,
+            hc_max=hc_max,
+            model_hint=model_hint,
+            tune=tune,
+            device=device,
+        )
+
+    return _load_project_or_add(
+        gf=gf,
+        pj=pj,
+        lbl=lbl,
+        mode=mode,
+        n_embd=n_embd,
+        n_model_layers=n_model_layers,
+        hc_max=hc_max,
+        model_hint=model_hint,
+        tune=tune,
+        device=device,
+    )
+
+
+def _load_cast(
+    *,
+    gf: GgufFile,
+    pj: dict[str, Any],
+    lbl: str,
+    n_embd: int | None,
+    n_model_layers: int | None,
+    hc_max: int,
+    model_hint: str,
+    tune: CvecTune,
+    device: torch.device | str,
+) -> ControlVector:
+    cj = pj.get("cast")
+    if not isinstance(cj, dict):
+        raise ValueError(f"control vector {lbl}: mode 'cast' requires a 'cast' object in JSON")
+
+    t_mu = gf.tensor("router.mu")
+    t_w = gf.tensor("router.w")
+    if t_mu is None or t_w is None:
+        raise ValueError(f"control vector {lbl}: CAST package missing router.mu or router.w")
+    if t_mu.ggml_type != GGML_TYPE_F32 or t_mu.n_dims != 1:
+        raise ValueError(f"control vector {lbl}: router.mu must be F32 [n_embd]")
+
+    D = int(t_mu.ne[0]) if n_embd is None else int(n_embd)
+    if t_mu.ne[0] != D:
+        raise ValueError(f"control vector {lbl}: router.mu width {t_mu.ne[0]} != {D}")
+
+    R = int(cj.get("n_routes", 0))
+    E = int(cj.get("n_experts", 0))
+    rl = int(cj.get("router_layer", -1))
+    if not (1 <= R <= K_CAST_MAX_ROUTES):
+        raise ValueError(f"control vector {lbl}: cast.n_routes={R} out of 1..{K_CAST_MAX_ROUTES}")
+    if not (1 <= E <= K_CAST_MAX_EXPERTS):
+        raise ValueError(f"control vector {lbl}: cast.n_experts={E} out of 1..{K_CAST_MAX_EXPERTS}")
+    if t_w.ggml_type != GGML_TYPE_F32 or t_w.n_dims != 2 or t_w.ne[0] != D or t_w.ne[1] != R:
+        raise ValueError(f"control vector {lbl}: router.w must be F32 [{D}, {R}]")
+
+    router_bias_list = cj.get("router_bias", [])
+    if len(router_bias_list) != R:
+        raise ValueError(f"control vector {lbl}: cast.router_bias length != {R}")
+    rmap_rows = cj.get("route_map", [])
+    if len(rmap_rows) != R or any(not isinstance(row, list) or len(row) != 3 for row in rmap_rows):
+        raise ValueError(f"control vector {lbl}: cast.route_map must be [{R}][3]")
+    rmap_np = np.asarray(rmap_rows, dtype=np.int32)
+    if np.any((rmap_np < -1) | (rmap_np >= E)):
+        raise ValueError(f"control vector {lbl}: cast.route_map expert index out of range")
+
+    # Scan direction.<l>, target_proj.<l>, gate.dir.<l>
+    dir_layers: dict[int, Any] = {}
+    tp_layers: dict[int, Any] = {}
+    gd_layers: dict[int, Any] = {}
+    token_gates_json = cj.get("token_gates", [])
+    if not isinstance(token_gates_json, list) or len(token_gates_json) > K_CAST_MAX_TOKEN_GATES:
+        raise ValueError(
+            f"control vector {lbl}: cast.token_gates must have <= {K_CAST_MAX_TOKEN_GATES} entries"
+        )
+    K_gates = len(token_gates_json)
+
+    cast_w = 0
+    max_seen_layer = rl
+    for t in gf.tensor_list:
+        if t.name in ("router.mu", "router.w", "router.ood_basis", "gate.w", "gate.b"):
+            continue
+        if t.name.startswith("target_proj."):
+            layer = int(t.name[12:])
+            if t.ggml_type != GGML_TYPE_F32:
+                raise ValueError(f"control vector {lbl}: {t.name} must be F32")
+            tp_layers[layer] = t
+            max_seen_layer = max(max_seen_layer, layer)
+            continue
+        if t.name.startswith("gate.dir."):
+            if K_gates <= 0:
+                raise ValueError(f"control vector {lbl}: {t.name} requires cast.token_gates")
+            layer = int(t.name[9:])
+            if t.ggml_type != GGML_TYPE_F32:
+                raise ValueError(f"control vector {lbl}: {t.name} must be F32")
+            gd_layers[layer] = t
+            max_seen_layer = max(max_seen_layer, layer)
+            continue
+        if not t.name.startswith("direction."):
+            raise ValueError(f"control vector {lbl}: unexpected tensor '{t.name}'")
+        layer = int(t.name[10:])
+        if t.ggml_type != GGML_TYPE_F32 or t.n_dims != 2 or t.ne[1] != E:
+            raise ValueError(f"control vector {lbl}: {t.name} must be F32 [width, {E}]")
+        if t.ne[0] % D != 0:
+            raise ValueError(f"control vector {lbl}: {t.name} width {t.ne[0]} not divisible by {D}")
+        t_streams = t.ne[0] // D
+        if t_streams > 1 and hc_max == 1:
+            hc_max = t_streams
+        if t.ne[0] != D and t.ne[0] != hc_max * D:
+            raise ValueError(
+                f"control vector {lbl}: {t.name} width {t.ne[0]} != {D} or {hc_max * D}"
+            )
+        if cast_w == 0:
+            cast_w = t.ne[0]
+        elif t.ne[0] != cast_w:
+            raise ValueError(f"control vector {lbl}: {t.name} mixes broadcast and per-stream width")
+        dir_layers[layer] = t
+        max_seen_layer = max(max_seen_layer, layer)
+
+    if not dir_layers:
+        raise ValueError(f"control vector {lbl}: no direction.<l> tensors")
+
+    cast_streams = 1 if cast_w == D else hc_max
+    dir_first, dir_last = min(dir_layers), max(dir_layers)
+    lr = pj.get("layer_range")
+    if isinstance(lr, list) and len(lr) == 2:
+        first, last = int(lr[0]), int(lr[1])
+    else:
+        first, last = dir_first, dir_last
+    if tune.first is not None:
+        first = int(tune.first)
+    if tune.last is not None:
+        last = int(tune.last)
+
+    n_layers = (
+        int(n_model_layers)
+        if n_model_layers is not None
+        else max(max_seen_layer, last, rl) + 1
+    )
+    if rl < 1 or rl >= n_layers:
+        raise ValueError(f"control vector {lbl}: cast.router_layer={rl} outside 1..{n_layers - 1}")
+    if first < 1 or last < first or last >= n_layers:
+        raise ValueError(f"control vector {lbl}: invalid CAST layer_range [{first}, {last}]")
+
+    scale = float(tune.strength) if tune.strength is not None else float(pj.get("scale", 1.0))
+    if scale == 0.0 or not math.isfinite(scale):
+        raise ValueError(f"control vector {lbl}: invalid CAST scale {scale}")
+
+    # OOD basis
+    t_ood = gf.tensor("router.ood_basis")
+    ood_raw_tau = float(cj.get("ood_max_dist", cj.get("ood_tau", 0.0)))
+    ood_tau = max(0.0, ood_raw_tau) if math.isfinite(ood_raw_tau) else 0.0
+    ood_raw_rank = 0
+    ood_pad_rank = 0
+    ood_basis_t: torch.Tensor | None = None
+    if t_ood is not None:
+        if t_ood.ggml_type not in (GGML_TYPE_F32, GGML_TYPE_F16) or t_ood.n_dims != 2:
+            raise ValueError(f"control vector {lbl}: router.ood_basis must be F32/F16 2D")
+        if t_ood.ne[0] != D or not (1 <= t_ood.ne[1] <= K_CAST_MAX_OOD_RANK):
+            raise ValueError(
+                f"control vector {lbl}: router.ood_basis must be [{D}, 1..{K_CAST_MAX_OOD_RANK}]"
+            )
+        if ood_tau > 0.0:
+            ood_raw_rank = int(t_ood.ne[1])
+            ood_pad_rank = cast_ood_rank_to_bucket(ood_raw_rank)
+            ood_basis_t = gf.read_torch_f32(t_ood)  # [ood_raw_rank, D]
+
+    # Token gates
+    has_gate_dirs = len(gd_layers) > 0
+    E_total = E
+    gates: list[CastTokenGateConfig] = []
+    gate_w_t: torch.Tensor | None = None
+    expert_names = [str(x) for x in cj.get("expert_names", [])]
+    route_names = [str(x) for x in cj.get("route_names", [])]
+
+    if K_gates > 0:
+        t_gw = gf.tensor("gate.w")
+        t_gb = gf.tensor("gate.b")
+        if t_gw is None:
+            raise ValueError(f"control vector {lbl}: cast.token_gates requires tensor gate.w")
+        gw_ok = (t_gw.n_dims == 2 and t_gw.ne[0] == D and t_gw.ne[1] == K_gates) or (
+            t_gw.n_dims == 1 and K_gates == 1 and t_gw.ne[0] == D
+        )
+        if t_gw.ggml_type not in (GGML_TYPE_F32, GGML_TYPE_F16) or not gw_ok:
+            raise ValueError(f"control vector {lbl}: gate.w must be F32/F16 [{D}, {K_gates}]")
+        gb_arr: np.ndarray | None = None
+        if t_gb is not None:
+            if t_gb.ggml_type != GGML_TYPE_F32 or t_gb.n_dims != 1 or t_gb.ne[0] != K_gates:
+                raise ValueError(f"control vector {lbl}: gate.b must be F32 [{K_gates}]")
+            gb_arr = gf.read_numpy_f32(t_gb)
+
+        if has_gate_dirs:
+            if E + K_gates > K_CAST_MAX_EXPERTS:
+                raise ValueError(
+                    f"control vector {lbl}: n_experts + n_gates exceeds {K_CAST_MAX_EXPERTS}"
+                )
+            E_total = E + K_gates
+
+        gw_np = gf.read_numpy_f32(t_gw).reshape(K_gates, D)
+        gate_w_t = torch.from_numpy(gw_np.copy())
+
+        for k, gj in enumerate(token_gates_json):
+            if not isinstance(gj, dict):
+                raise ValueError(f"control vector {lbl}: token_gates[{k}] must be an object")
+            eidx_raw = gj.get("expert_idx", -1)
+            if isinstance(eidx_raw, str):
+                if eidx_raw in expert_names[:E]:
+                    eidx = expert_names[:E].index(eidx_raw)
+                else:
+                    raise ValueError(
+                        f"control vector {lbl}: token_gates[{k}] unknown expert {eidx_raw!r}"
+                    )
+            else:
+                eidx = int(eidx_raw)
+            if eidx < 0 and has_gate_dirs:
+                eidx = E + k
+            if eidx < -1 or eidx >= E_total:
+                raise ValueError(f"control vector {lbl}: token_gates[{k}] expert_idx out of range")
+            gamma = float(gj.get("gamma", gj.get("decay", 0.9)))
+            i_max = float(gj.get("i_max", 4.0))
+            u_max = float(gj.get("u_max", 2.0))
+            if not (0.0 <= gamma <= 1.0) or i_max < 0.0 or u_max < 0.0:
+                raise ValueError(f"control vector {lbl}: token_gates[{k}] invalid PID bounds")
+            bias_val = float(gb_arr[k]) if gb_arr is not None else float(gj.get("bias", 0.0))
+            gates.append(
+                CastTokenGateConfig(
+                    name=str(gj.get("name", f"gate_{k}")),
+                    kp=float(gj.get("kp", 0.0)),
+                    ki=float(gj.get("ki", 0.0)),
+                    kd=float(gj.get("kd", 0.0)),
+                    gamma=gamma,
+                    i_max=i_max,
+                    u_max=u_max,
+                    threshold=float(gj.get("threshold", gj.get("thresh", 0.0))),
+                    bias=bias_val,
+                    phase_mask=int(gj.get("phase_mask", 0x7C)) & 0xFF,
+                    expert_idx=eidx,
+                    inject_mode=parse_inject_mode(gj.get("inject_mode", 0)),
+                    target_proj=float(gj.get("target_proj", 0.0)),
+                )
+            )
+
+    # Steering geometry
+    default_im = parse_inject_mode(cj.get("inject_mode", 0))
+    expert_modes = [default_im] * E_total
+    if "expert_inject_mode" in cj:
+        eim_raw = cj["expert_inject_mode"]
+        if not isinstance(eim_raw, list) or len(eim_raw) != E:
+            raise ValueError(f"control vector {lbl}: cast.expert_inject_mode length != {E}")
+        for e in range(E):
+            expert_modes[e] = parse_inject_mode(eim_raw[e])
+    has_steer_geom = any(expert_modes[e] != INJECT_ADDITIVE for e in range(E))
+
+    # Expert direction tensor [n_layers, E_total, cast_w], pre-scaled by `scale`.
+    dir_data_np = np.zeros((n_layers, E_total, cast_w), dtype=np.float32)
+    for l in range(first, last + 1):
+        t = dir_layers.get(l)
+        if t is None:
+            raise ValueError(f"control vector {lbl}: missing direction.{l}")
+        arr = gf.read_numpy_f32(t)  # [E, cast_w]
+        dir_data_np[l, :E, :] = arr * np.float32(scale)
+        if has_gate_dirs and l in gd_layers:
+            tg = gd_layers[l]
+            if tg.ne[0] != cast_w:
+                raise ValueError(f"control vector {lbl}: gate.dir.{l} width mismatch")
+            garr = gf.read_numpy_f32(tg).reshape(K_gates, cast_w)
+            dir_data_np[l, E : E + K_gates, :] = garr * np.float32(scale)
+
+    # Target projections [n_layers, E_total, cast_streams] when steering geometry is active.
+    target_proj_t: torch.Tensor | None = None
+    if has_steer_geom:
+        tp_np = np.zeros((n_layers, E_total, cast_streams), dtype=np.float32)
+        tp_json = cj.get("target_proj")
+        if isinstance(tp_json, (int, float)) and not isinstance(tp_json, bool):
+            tp_np[:, :E, :] = np.float32(tp_json)
+        elif isinstance(tp_json, list):
+            if len(tp_json) != E:
+                raise ValueError(f"control vector {lbl}: cast.target_proj length != {E}")
+            for e in range(E):
+                tp_np[:, e, :] = np.float32(tp_json[e])
+        for l, tp_info in tp_layers.items():
+            if not (0 <= l < n_layers):
+                raise ValueError(f"control vector {lbl}: target_proj.{l} outside layers")
+            tarr = gf.read_numpy_f32(tp_info)
+            if tp_info.n_dims == 1 or tp_info.ne[0] == 1:
+                flat = tarr.reshape(E)
+                tp_np[l, :E, :] = flat[:, None]
+            elif tp_info.ne[0] == cast_streams:
+                # GGML ne=[cast_streams, E] -> c_shape=(E, cast_streams)
+                tp_np[l, :E, :] = tarr.reshape(E, cast_streams)
+            else:
+                raise ValueError(f"control vector {lbl}: target_proj.{l} stream count mismatch")
+        target_proj_t = torch.from_numpy(tp_np)
+
+    think_after = max(0, int(cj.get("think_after", 24)))
+    ramp_start = max(0, int(cj.get("think_ramp_start", think_after)))
+    ramp_end = max(ramp_start, int(cj.get("think_ramp_end", ramp_start)))
+    prefill_out_boost = float(cj.get("prefill_out_boost", 1.0))
+    if not math.isfinite(prefill_out_boost) or not (0.0 < prefill_out_boost <= 4.0):
+        raise ValueError(f"control vector {lbl}: cast.prefill_out_boost must be in (0, 4]")
+    min_margin = float(cj.get("min_margin", 0.0))
+    soft_margin = max(0.0, float(cj.get("soft_margin", 0.0)))
+    top2_min_score = max(0.0, float(cj.get("top2_min_score", 0.0)))
+
+    compat_mask = _compute_compat_mask(
+        n_routes=R,
+        n_base_experts=E,
+        route_names=route_names,
+        route_map_np=rmap_np,
+        dir_data_np=dir_data_np,
+        first=first,
+        last=last,
+        top2_min_score=top2_min_score,
+        explicit_compat=cj.get("top2_compat") if "top2_compat" in cj else None,
+    )
+
+    bundle = CastBundle(
+        router_layer=rl,
+        n_routes=R,
+        n_experts=E_total,
+        n_base_experts=E,
+        dir_streams=cast_streams,
+        first=first,
+        last=last,
+        think_after=think_after,
+        think_ramp_start=ramp_start,
+        think_ramp_end=ramp_end,
+        prefill_out_boost=prefill_out_boost,
+        reroute_on_think_close=bool(cj.get("reroute_on_think_close", False)),
+        per_token_route=bool(cj.get("per_token_route", False)),
+        min_margin=min_margin,
+        soft_margin=soft_margin,
+        top2_min_score=top2_min_score,
+        route_names=route_names,
+        expert_names=expert_names,
+        router_mu=gf.read_torch_f32(t_mu),  # [D]
+        router_w=gf.read_torch_f32(t_w),  # [R, D]
+        router_bias=torch.tensor(router_bias_list, dtype=torch.float32),  # [R]
+        compat_mask=compat_mask,
+        route_map=torch.from_numpy(rmap_np.copy()),  # [R, 3]
+        dir_data=torch.from_numpy(dir_data_np),  # [n_layers, E_total, cast_w]
+        has_steer_geom=has_steer_geom,
+        expert_inject_mode=expert_modes,
+        target_proj=target_proj_t,
+        ood_rank=ood_pad_rank,
+        ood_raw_rank=ood_raw_rank,
+        ood_max_dist=ood_tau if ood_pad_rank > 0 else 0.0,
+        ood_basis=ood_basis_t,
+        post_tool_token=int(cj.get("post_tool_token", -1)),
+        gates=gates,
+        gate_w=gate_w_t,
+    )
+
+    scales = torch.zeros(n_layers, dtype=torch.float32)
+    norms = torch.zeros(n_layers, dtype=torch.float32)
+    scales[first : last + 1] = 1.0
+    norms[first : last + 1] = 1.0
+
+    cv = ControlVector(
+        mode=CvecMode.CAST,
+        n_embd=D,
+        n_layers=n_layers,
+        first=first,
+        last=last,
+        user_scale=scale,
+        path=lbl,
+        arch=model_hint,
+        description=str(pj.get("description", "")),
+        dir=torch.zeros((n_layers, D), dtype=torch.float32),
+        scales=scales,
+        norms=norms,
+        dir_streams=1,
+        n_dirs=len(dir_layers),
+        cast=bundle,
+    )
+    cv.salt = _compute_salt(cv)
+    return cv.to(device)
+
+
+def _load_project_or_add(
+    *,
+    gf: GgufFile,
+    pj: dict[str, Any],
+    lbl: str,
+    mode: CvecMode,
+    n_embd: int | None,
+    n_model_layers: int | None,
+    hc_max: int,
+    model_hint: str,
+    tune: CvecTune,
+    device: torch.device | str,
+) -> ControlVector:
+    dir_tensors: dict[int, Any] = {}
+    t_cond_w = None
+    t_cond_mu = None
+    dir_w = 0
+
+    for t in gf.tensor_list:
+        if t.name == "condition.w":
+            if t.n_dims != 1 or t.ggml_type != GGML_TYPE_F32:
+                raise ValueError(f"control vector {lbl}: condition.w must be 1D F32")
+            t_cond_w = t
+            continue
+        if t.name == "condition.mu":
+            if t.n_dims != 1 or t.ggml_type != GGML_TYPE_F32:
+                raise ValueError(f"control vector {lbl}: condition.mu must be 1D F32")
+            t_cond_mu = t
+            continue
+        if not t.name.startswith("direction."):
+            raise ValueError(f"control vector {lbl}: unexpected tensor '{t.name}'")
+        layer = int(t.name[10:])
+        if t.n_dims != 1 or t.ggml_type != GGML_TYPE_F32:
+            raise ValueError(f"control vector {lbl}: {t.name} must be 1D F32")
+        if dir_w == 0:
+            dir_w = int(t.ne[0])
+        elif int(t.ne[0]) != dir_w:
+            raise ValueError(
+                f"control vector {lbl}: {t.name} width {t.ne[0]} mismatches {dir_w}"
+            )
+        dir_tensors[layer] = t
+
+    if not dir_tensors:
+        raise ValueError(f"control vector {lbl}: file holds no direction.<l> tensors")
+
+    if n_embd is not None:
+        D = int(n_embd)
+        if dir_w != D:
+            if dir_w % D == 0 and (hc_max == 1 or dir_w == hc_max * D):
+                hc_max = dir_w // D
+            else:
+                raise ValueError(
+                    f"control vector {lbl}: direction width {dir_w} != {D} (or {hc_max * D})"
+                )
+    else:
+        if t_cond_mu is not None:
+            D = int(t_cond_mu.ne[0])
+            if dir_w % D == 0:
+                hc_max = max(hc_max, dir_w // D)
+        elif hc_max > 1 and dir_w % hc_max == 0:
+            D = dir_w // hc_max
+        else:
+            D = dir_w
+
+    streams = 1 if dir_w == D else hc_max
+    dir_first, dir_last = min(dir_tensors), max(dir_tensors)
+    lr = pj.get("layer_range")
+    if isinstance(lr, list) and len(lr) == 2:
+        first, last = int(lr[0]), int(lr[1])
+    else:
+        first, last = dir_first, dir_last
+
+    scale = float(pj.get("scale", 1.0))
+    cond_layer = int(pj.get("condition_layer", -1)) if pj.get("condition_layer") is not None else -1
+    cond_tau = float(pj.get("condition_threshold", 0.0)) if pj.get("condition_threshold") is not None else 0.0
+    cond_inv = bool(pj.get("condition_invert", False)) if pj.get("condition_invert") is not None else False
+
+    if tune.first is not None:
+        first = int(tune.first)
+    if tune.last is not None:
+        last = int(tune.last)
+    if tune.strength is not None:
+        scale = float(tune.strength)
+    if tune.mode is not None:
+        mode = tune.mode
+    if tune.condition_layer is not None:
+        cond_layer = int(tune.condition_layer)
+    if tune.condition_threshold is not None:
+        cond_tau = float(tune.condition_threshold)
+    if tune.condition_invert is not None:
+        cond_inv = bool(tune.condition_invert)
+
+    n_layers = (
+        int(n_model_layers)
+        if n_model_layers is not None
+        else max(dir_last, last, cond_layer, 1) + 1
+    )
+
+    if first < 1 or last < first or last >= n_layers:
+        raise ValueError(f"control vector {lbl}: invalid layer_range [{first}, {last}] for {n_layers} layers")
+    if mode == CvecMode.PROJECT:
+        if not math.isfinite(scale) or scale <= 0.0:
+            raise ValueError(f"control vector {lbl}: project scale must be > 0, got {scale}")
+    else:
+        if not math.isfinite(scale) or scale == 0.0:
+            raise ValueError(f"control vector {lbl}: add scale must be finite nonzero, got {scale}")
+
+    if cond_layer >= 0:
+        if mode != CvecMode.PROJECT:
+            raise ValueError(
+                f"control vector {lbl}: conditional gating (condition_layer >= 0) is only supported for mode 'project'"
+            )
+        if cond_layer < 1 or cond_layer >= n_layers:
+            raise ValueError(f"control vector {lbl}: condition_layer={cond_layer} out of 1..{n_layers - 1}")
+        if not math.isfinite(cond_tau) or not (-1.0 <= cond_tau <= 1.0):
+            raise ValueError(f"control vector {lbl}: condition_threshold={cond_tau} not in [-1, 1]")
+    elif cond_layer < -1:
+        raise ValueError(f"control vector {lbl}: condition_layer must be -1 or >= 1")
+
+    raw_dirs: dict[int, np.ndarray] = {}
+    for l, t in dir_tensors.items():
+        if l < 1 or l >= n_layers:
+            raise ValueError(f"control vector {lbl}: direction.{l} outside {n_layers} layers")
+        raw_dirs[l] = gf.read_numpy_f32(t).reshape(dir_w)
+
+    raw_cw = gf.read_numpy_f32(t_cond_w).reshape(-1) if t_cond_w is not None else None
+    raw_cmu = gf.read_numpy_f32(t_cond_mu).reshape(-1) if t_cond_mu is not None else None
+    if raw_cmu is not None and raw_cmu.shape[0] != D:
+        raise ValueError(f"control vector {lbl}: condition.mu width {raw_cmu.shape[0]} != {D}")
+
+    cv = _build_project_or_add_cv(
+        raw_dirs=raw_dirs,
+        raw_cw=raw_cw,
+        raw_cmu=raw_cmu,
+        mode=mode,
+        n_embd=D,
+        n_layers=n_layers,
+        streams=streams,
+        hc_max=hc_max,
+        first=first,
+        last=last,
+        scale=scale,
+        cond_layer=cond_layer,
+        cond_tau=cond_tau,
+        cond_inv=cond_inv,
+        lbl=lbl,
+        model_hint=model_hint,
+        description=str(pj.get("description", "")),
+    )
+    return cv.to(device)
+
+
+def _build_project_or_add_cv(
+    *,
+    raw_dirs: dict[int, np.ndarray],
+    raw_cw: np.ndarray | None,
+    raw_cmu: np.ndarray | None,
+    mode: CvecMode,
+    n_embd: int,
+    n_layers: int,
+    streams: int,
+    hc_max: int,
+    first: int,
+    last: int,
+    scale: float,
+    cond_layer: int,
+    cond_tau: float,
+    cond_inv: bool,
+    lbl: str,
+    model_hint: str,
+    description: str,
+) -> ControlVector:
+    """Normalizes raw directions identically to Radiance `core/cvec.cpp` lines 1037-1155."""
+    dir_w = streams * n_embd
+    dir_np = np.zeros((n_layers, dir_w), dtype=np.float32)
+    scales_np = np.zeros((n_layers,), dtype=np.float32)
+    norms_np = np.zeros((n_layers,), dtype=np.float32)
+
+    for l, row in raw_dirs.items():
+        if l < 1 or l >= n_layers:
+            continue
+        views = row.astype(np.float64).reshape(streams, n_embd)
+        snorms = np.sqrt(np.sum(views * views, axis=1))
+        if not np.all(np.isfinite(snorms)):
+            raise ValueError(f"control vector {lbl}: direction.{l} has non-finite values")
+        max_norm = float(np.max(snorms))
+        if not (max_norm > 0.0) or not math.isfinite(max_norm):
+            raise ValueError(f"control vector {lbl}: direction.{l} has zero norm")
+
+        for s in range(streams):
+            ns = float(snorms[s])
+            if ns == 0.0:
+                continue
+            if mode == CvecMode.ADD or streams == 1:
+                inv = np.float32(1.0 / max_norm)
+            else:
+                inv = np.float32(math.sqrt(ns / max_norm) / ns)
+            dir_np[l, s * n_embd : (s + 1) * n_embd] = row[s * n_embd : (s + 1) * n_embd] * inv
+
+        norms_np[l] = np.float32(max_norm)
+        scales_np[l] = np.float32(max_norm) * np.float32(scale) if first <= l <= last else np.float32(0.0)
+
+    for l in range(first, last + 1):
+        if scales_np[l] == 0.0:
+            raise ValueError(
+                f"control vector {lbl}: range {first}:{last} includes layer {l} with no direction"
+            )
+
+    cond_w_t: torch.Tensor | None = None
+    cond_mu_t: torch.Tensor | None = None
+    cond_has_mu = False
+    cond_custom_w = False
+    if cond_layer >= 1:
+        if raw_cw is not None:
+            cond_w_t = _extract_unit_cond_w(raw_cw, n_embd, hc_max, "condition.w")
+            cond_custom_w = True
+        else:
+            if cond_layer not in raw_dirs:
+                raise ValueError(
+                    f"control vector {lbl}: condition_layer {cond_layer} requires condition.w or direction.{cond_layer}"
+                )
+            cond_w_t = _extract_unit_cond_w(
+                raw_dirs[cond_layer], n_embd, hc_max, f"direction.{cond_layer}"
+            )
+            cond_custom_w = False
+        if raw_cmu is not None:
+            if not np.all(np.isfinite(raw_cmu)):
+                raise ValueError(f"control vector {lbl}: condition.mu contains non-finite values")
+            cond_mu_t = torch.from_numpy(raw_cmu.astype(np.float32, copy=True))
+            cond_has_mu = True
+        else:
+            cond_mu_t = torch.zeros((n_embd,), dtype=torch.float32)
+
+    cv = ControlVector(
+        mode=mode,
+        n_embd=n_embd,
+        n_layers=n_layers,
+        first=first,
+        last=last,
+        user_scale=scale,
+        path=lbl,
+        arch=model_hint,
+        description=description,
+        dir=torch.from_numpy(dir_np),
+        scales=torch.from_numpy(scales_np),
+        norms=torch.from_numpy(norms_np),
+        dir_streams=streams,
+        n_dirs=len(raw_dirs),
+        condition_layer=cond_layer,
+        condition_threshold=cond_tau if cond_layer >= 1 else 0.0,
+        condition_invert=cond_inv if cond_layer >= 1 else False,
+        condition_has_mu=cond_has_mu,
+        condition_custom_w=cond_custom_w,
+        condition_w=cond_w_t,
+        condition_mu=cond_mu_t,
+        raw_directions=raw_dirs,
+        raw_cond_w=raw_cw,
+        raw_cond_mu=raw_cmu,
+    )
+    cv.salt = _compute_salt(cv)
+    return cv
+
+
+def retune_control_vector(
+    cv: ControlVector, tune: CvecTune, device: torch.device | str | None = None
+) -> ControlVector:
+    """Re-tune an already-loaded `project`/`add` vector in memory (matching Radiance CvecSlots::retune)."""
+    if cv.mode == CvecMode.CAST:
+        raise ValueError("Live retune is only supported for 'project' and 'add' slots")
+    mode = tune.mode if tune.mode is not None else cv.mode
+    first = tune.first if tune.first is not None else cv.first
+    last = tune.last if tune.last is not None else cv.last
+    scale = tune.strength if tune.strength is not None else cv.user_scale
+    cond_layer = tune.condition_layer if tune.condition_layer is not None else cv.condition_layer
+    cond_tau = (
+        tune.condition_threshold if tune.condition_threshold is not None else cv.condition_threshold
+    )
+    cond_inv = tune.condition_invert if tune.condition_invert is not None else cv.condition_invert
+    if mode != CvecMode.PROJECT and cond_layer >= 0:
+        raise ValueError("conditional gating requires mode 'project'")
+    if cond_layer >= 1 and (not math.isfinite(cond_tau) or not (-1.0 <= cond_tau <= 1.0)):
+        raise ValueError("condition_threshold must be finite in [-1.0, 1.0]")
+    target_dev = device if device is not None else cv.dir.device
+    updated = _build_project_or_add_cv(
+        raw_dirs=cv.raw_directions,
+        raw_cw=cv.raw_cond_w,
+        raw_cmu=cv.raw_cond_mu,
+        mode=mode,
+        n_embd=cv.n_embd,
+        n_layers=cv.n_layers,
+        streams=cv.dir_streams,
+        hc_max=max(1, cv.dir_streams),
+        first=first,
+        last=last,
+        scale=scale,
+        cond_layer=cond_layer,
+        cond_tau=cond_tau,
+        cond_inv=cond_inv,
+        lbl=cv.path,
+        model_hint=cv.arch,
+        description=cv.description,
+    )
+    return updated.to(target_dev)

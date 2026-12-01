@@ -52,6 +52,7 @@ from vllm.config import (
     KVTransferConfig,
     LoadConfig,
     LoggingConfig,
+    ControlVectorConfig,
     LoRAConfig,
     MambaConfig,
     ModelConfig,
@@ -695,6 +696,12 @@ class EngineArgs:
     enable_mixed_moe_lora_format: bool = LoRAConfig.enable_mixed_moe_lora_format
     enable_moe_shared_loras: bool = LoRAConfig.enable_moe_shared_loras
     max_lora_cls_labels: int | None = LoRAConfig.max_lora_cls_labels
+
+    # Control Vector (CAST v3+ / Conditional Projection) fields
+    control_vector_dir: str | None = ControlVectorConfig.control_vector_dir
+    control_vector_default: bool = ControlVectorConfig.control_vector_default
+    max_control_vector_slots: int = ControlVectorConfig.max_control_vector_slots
+    control_vector_hc_streams: int = ControlVectorConfig.hc_streams
 
     ray_workers_use_nsight: bool = ParallelConfig.ray_workers_use_nsight
     num_gpu_blocks_override: int | None = CacheConfig.num_gpu_blocks_override
@@ -1652,6 +1659,36 @@ class EngineArgs:
             **lora_kwargs["enable_embedding_modules"],
         )
         lora_group.add_argument("--default-mm-loras", **lora_kwargs["default_mm_loras"])
+
+        # Control Vector (CAST v3+ / Conditional Projection) configs
+        cvec_group = parser.add_argument_group(
+            title="ControlVectorConfig",
+            description=ControlVectorConfig.__doc__,
+        )
+        cvec_group.add_argument(
+            "--control-vector-dir",
+            type=str,
+            default=EngineArgs.control_vector_dir,
+            help="Directory containing .control-vector.gguf + .json sidecars.",
+        )
+        cvec_group.add_argument(
+            "--control-vector-default",
+            action=argparse.BooleanOptionalAction,
+            default=EngineArgs.control_vector_default,
+            help="Enable default/auto control vector when requests omit control_vector.",
+        )
+        cvec_group.add_argument(
+            "--max-control-vector-slots",
+            type=int,
+            default=EngineArgs.max_control_vector_slots,
+            help="Maximum number of concurrently loaded control-vector slots.",
+        )
+        cvec_group.add_argument(
+            "--control-vector-hc-streams",
+            type=int,
+            default=EngineArgs.control_vector_hc_streams,
+            help="Hyper-Connections residual stream count (1 for dense, >1 for HC MoE).",
+        )
         lora_group.add_argument(
             "--specialize-active-lora", **lora_kwargs["specialize_active_lora"]
         )
@@ -2768,6 +2805,17 @@ class EngineArgs:
             else None
         )
 
+        control_vector_config = (
+            ControlVectorConfig(
+                control_vector_dir=self.control_vector_dir,
+                control_vector_default=self.control_vector_default,
+                max_control_vector_slots=self.max_control_vector_slots,
+                hc_streams=self.control_vector_hc_streams,
+            )
+            if self.control_vector_dir
+            else None
+        )
+
         if (
             lora_config is not None
             and speculative_config is not None
@@ -2959,6 +3007,7 @@ class EngineArgs:
             mamba_config=mamba_config,
             kernel_config=kernel_config,
             lora_config=lora_config,
+            control_vector_config=control_vector_config,
             speculative_config=speculative_config,
             watermark_config=watermark_config,
             diffusion_config=diffusion_config,

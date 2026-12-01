@@ -569,6 +569,14 @@ class ChatCompletionRequest(OpenAIBaseModel):
         ),
     )
 
+    control_vector: bool | str | list[str] | None = Field(
+        default=None,
+        description=(
+            "Optional CAST v3+ or conditional-projection control vector selector "
+            "(e.g. 'off', 'auto', or ['auto', 'auto-refusal'])."
+        ),
+    )
+
     repetition_detection: RepetitionDetectionParams | None = Field(
         default=None,
         description="Parameters for detecting repetitive N-gram patterns "
@@ -849,6 +857,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
             thinking_token_budget=self.thinking_token_budget,
             allowed_token_ids=self.allowed_token_ids,
             extra_args=extra_args or None,
+            control_vector=self.control_vector,
             skip_clone=True,  # Created fresh per request, safe to skip clone
             repetition_detection=self.repetition_detection,
             routed_experts_prompt_start=self.routed_experts_prompt_start,
