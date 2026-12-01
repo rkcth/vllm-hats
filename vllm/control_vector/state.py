@@ -17,13 +17,18 @@ Implements:
 
 from __future__ import annotations
 
+import json
+import logging
 import math
+import os
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import torch
+
+logger = logging.getLogger(__name__)
 
 from .loader import (
     K_CAST_MAX_SEQ_SLOTS,
@@ -215,13 +220,67 @@ class SlotEntry:
     cv: ControlVector
     source: str = ""
     in_use: int = 0
+    manifest_path: str | None = None
+    manifest_tune: dict[str, Any] | None = None
+
+
+def _tune_to_dict(tune: CvecTune | None) -> dict[str, Any] | None:
+    if tune is None or tune.empty():
+        return None
+    d: dict[str, Any] = {}
+    if tune.first is not None:
+        d["first"] = int(tune.first)
+    if tune.last is not None:
+        d["last"] = int(tune.last)
+    if tune.strength is not None:
+        d["strength"] = float(tune.strength)
+    if tune.mode is not None:
+        d["mode"] = tune.mode.value
+    if tune.condition_layer is not None:
+        d["condition_layer"] = int(tune.condition_layer)
+    if tune.condition_threshold is not None:
+        d["condition_threshold"] = float(tune.condition_threshold)
+    if tune.condition_invert is not None:
+        d["condition_invert"] = bool(tune.condition_invert)
+    return d or None
+
+
+def _tune_from_dict(d: dict[str, Any] | None) -> CvecTune | None:
+    if not d:
+        return None
+    return CvecTune(
+        first=int(d["first"]) if d.get("first") is not None else None,
+        last=int(d["last"]) if d.get("last") is not None else None,
+        strength=float(d["strength"]) if d.get("strength") is not None else None,
+        mode=CvecMode(d["mode"]) if d.get("mode") is not None else None,
+        condition_layer=(
+            int(d["condition_layer"]) if d.get("condition_layer") is not None else None
+        ),
+        condition_threshold=(
+            float(d["condition_threshold"]) if d.get("condition_threshold") is not None else None
+        ),
+        condition_invert=(
+            bool(d["condition_invert"]) if d.get("condition_invert") is not None else None
+        ),
+    )
+
+
+def _merge_tune_dicts(
+    base: dict[str, Any] | None, overlay: CvecTune
+) -> dict[str, Any] | None:
+    merged = dict(base) if base else {}
+    ov = _tune_to_dict(overlay)
+    if ov:
+        merged.update(ov)
+    return merged or None
 
 
 class ControlVectorRegistry:
     """Thread-safe registry of named control-vector slots + per-sequence isolated state.
 
     Matches Radiance's `CvecSlots` semantics while adding multi-slot isolation
-    for PyTorch/vLLM execution on CUDA, ROCm, or CPU.
+    and optional cross-process atomic manifest sync (for vLLM V1 multiprocessing
+    where `APIServer` and `EngineCore` run in separate PIDs).
     """
 
     def __init__(
@@ -235,6 +294,7 @@ class ControlVectorRegistry:
         max_seq_slots: int = K_CAST_MAX_SEQ_SLOTS,
         device: torch.device | str = "cpu",
         default_reasoning: ReasoningConfig | None = None,
+        sync_file: str | Path | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self.n_embd = n_embd
@@ -245,6 +305,12 @@ class ControlVectorRegistry:
         self.max_seq_slots = max(1, max_seq_slots)
         self.device = torch.device(device)
         self.default_reasoning = default_reasoning or ReasoningConfig()
+
+        env_sync = os.environ.get("VLLM_CAST_V3_SYNC_FILE", "").strip()
+        resolved_sync = sync_file if sync_file is not None else (env_sync or None)
+        self.sync_file: Path | None = Path(resolved_sync) if resolved_sync else None
+        self._last_sync_stat: tuple[int, int] | None = None
+        self._sync_generation: int = 0
 
         self._slots: dict[str, SlotEntry] = {}
         self._next_slot_id: int = 0
@@ -342,6 +408,132 @@ class ControlVectorRegistry:
             self._ensure_slot_state(entry)
             return entry
 
+    def write_sync_manifest(self) -> None:
+        """Atomically persist current slot table to `self.sync_file` for cross-process V1 sync."""
+        with self._lock:
+            if self.sync_file is None:
+                return
+            self._sync_generation += 1
+            slots_payload: dict[str, Any] = {}
+            for name, e in self._slots.items():
+                if e.manifest_path:
+                    slots_payload[name] = {
+                        "path": e.manifest_path,
+                        "tune": e.manifest_tune,
+                        "salt": f"0x{e.cv.salt:016x}",
+                        "source": e.source,
+                    }
+            payload = {
+                "version": 1,
+                "generation": self._sync_generation,
+                "default_enabled": self._default_enabled,
+                "slots": slots_payload,
+            }
+            try:
+                self.sync_file.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.sync_file.with_name(
+                    f".{self.sync_file.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+                )
+                tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+                os.replace(tmp, self.sync_file)
+                st = os.stat(self.sync_file)
+                self._last_sync_stat = (st.st_mtime_ns, st.st_size)
+            except Exception as exc:
+                logger.warning("vllm_cast_v3: failed writing sync manifest %s: %s", self.sync_file, exc)
+
+    def sync_from_manifest(self, *, force: bool = False) -> bool:
+        """Cheaply check `self.sync_file` via `os.stat` and apply any cross-process updates.
+
+        Designed for vLLM V1 multiprocessing (`APIServer` writes manifest on admin
+        mutations; `EngineCore` calls this cheaply before resolving requests).
+        Never raises — logs warnings on I/O or per-slot load errors so `EngineCore`
+        never crashes.
+        """
+        if self.sync_file is None:
+            return False
+        try:
+            st = os.stat(self.sync_file)
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            logger.debug("vllm_cast_v3: stat sync manifest failed: %s", exc)
+            return False
+
+        sig = (st.st_mtime_ns, st.st_size)
+        if not force and self._last_sync_stat == sig:
+            return False
+
+        with self._lock:
+            if not force and self._last_sync_stat == sig:
+                return False
+            try:
+                data = json.loads(self.sync_file.read_text(encoding="utf-8"))
+            except Exception as exc:
+                logger.warning("vllm_cast_v3: failed reading sync manifest %s: %s", self.sync_file, exc)
+                return False
+
+            if not isinstance(data, dict) or not isinstance(data.get("slots"), dict):
+                return False
+
+            manifest_slots: dict[str, Any] = data["slots"]
+            changed = False
+
+            # 1. Add or update slots present in manifest
+            for name, rec in manifest_slots.items():
+                if not isinstance(rec, dict) or not rec.get("path"):
+                    continue
+                target_salt = str(rec.get("salt", ""))
+                existing = self._slots.get(name)
+                if existing is not None and f"0x{existing.cv.salt:016x}" == target_salt:
+                    continue
+                if existing is not None and existing.in_use > 0:
+                    # Slot currently held by active request; skip until freed
+                    continue
+                try:
+                    tune = _tune_from_dict(rec.get("tune"))
+                    self.load_file(
+                        name,
+                        rec["path"],
+                        tune=tune,
+                        _write_manifest=False,
+                    )
+                    if rec.get("source"):
+                        self._slots[name].source = str(rec["source"])
+                    changed = True
+                except Exception as exc:
+                    logger.warning(
+                        "vllm_cast_v3: failed syncing slot %r from %s: %s",
+                        name,
+                        rec.get("path"),
+                        exc,
+                    )
+
+            # 2. Remove local manifest-tracked slots deleted in APIServer
+            for name in list(self._slots.keys()):
+                if name in manifest_slots:
+                    continue
+                entry = self._slots[name]
+                if entry.in_use > 0:
+                    continue
+                # Respect default_enabled=False from manifest before removing default slot
+                if name == DEFAULT_SLOT_NAME and not bool(data.get("default_enabled", False)):
+                    self._default_enabled = False
+                try:
+                    self.remove(name, _write_manifest=False)
+                    changed = True
+                except Exception as exc:
+                    logger.debug("vllm_cast_v3: deferred removing slot %r during sync: %s", name, exc)
+
+            # 3. Sync default_enabled flag
+            want_def = bool(data.get("default_enabled", False))
+            if want_def != self._default_enabled:
+                if not want_def or DEFAULT_SLOT_NAME in self._slots or self._default_cast_name is not None:
+                    self._default_enabled = want_def
+                    changed = True
+
+            self._last_sync_stat = sig
+            return changed
+
     def load_file(
         self,
         name: str,
@@ -349,10 +541,12 @@ class ControlVectorRegistry:
         *,
         sidecar_json: dict[str, Any] | str | Path | None = None,
         tune: CvecTune | None = None,
+        _write_manifest: bool = True,
     ) -> SlotEntry:
         """Load a `.control-vector.gguf` (+ `.json` sidecar) directly into slot `name`."""
+        abs_path = str(Path(gguf_path).expanduser().resolve())
         cv = load_control_vector(
-            gguf_path=gguf_path,
+            gguf_path=abs_path,
             sidecar_json=sidecar_json,
             n_embd=self.n_embd,
             n_model_layers=self.n_layers,
@@ -361,7 +555,12 @@ class ControlVectorRegistry:
             tune=tune,
             device=self.device,
         )
-        return self.register(name, cv, source=str(gguf_path))
+        entry = self.register(name, cv, source=abs_path)
+        entry.manifest_path = abs_path
+        entry.manifest_tune = _tune_to_dict(tune)
+        if _write_manifest:
+            self.write_sync_manifest()
+        return entry
 
     def load_bytes(
         self,
@@ -371,6 +570,7 @@ class ControlVectorRegistry:
         sidecar_json: dict[str, Any] | None = None,
         tune: CvecTune | None = None,
         label: str = "<upload>",
+        _write_manifest: bool = True,
     ) -> SlotEntry:
         cv = load_control_vector(
             gguf_bytes=gguf_bytes,
@@ -383,9 +583,28 @@ class ControlVectorRegistry:
             device=self.device,
             label=label,
         )
-        return self.register(name, cv, source=label)
+        entry = self.register(name, cv, source=label)
+        entry.manifest_tune = _tune_to_dict(tune)
+        if self.sync_file is not None:
+            try:
+                blob_dir = self.sync_file.with_name(f"{self.sync_file.stem}_blobs")
+                blob_dir.mkdir(parents=True, exist_ok=True)
+                blob_path = blob_dir / f"{name}_{cv.salt:016x}.gguf"
+                tmp_blob = blob_path.with_suffix(f".tmp.{os.getpid()}")
+                tmp_blob.write_bytes(gguf_bytes)
+                os.replace(tmp_blob, blob_path)
+                if sidecar_json is not None:
+                    blob_path.with_suffix(".json").write_text(
+                        json.dumps(sidecar_json, indent=2), encoding="utf-8"
+                    )
+                entry.manifest_path = str(blob_path.resolve())
+            except Exception as exc:
+                logger.warning("vllm_cast_v3: failed persisting uploaded blob for %r: %s", name, exc)
+        if _write_manifest:
+            self.write_sync_manifest()
+        return entry
 
-    def load_directory(self, directory: str | Path) -> list[str]:
+    def load_directory(self, directory: str | Path, *, _write_manifest: bool = True) -> list[str]:
         """Auto-discover and load all `.gguf` control vectors in a directory.
 
         A CAST bundle is registered under `"auto"` (plus its stem if another CAST
@@ -397,8 +616,9 @@ class ControlVectorRegistry:
         if not root.is_dir():
             return loaded
         for gguf in sorted(root.glob("*.gguf")):
+            abs_path = str(gguf.resolve())
             cv = load_control_vector(
-                gguf_path=gguf,
+                gguf_path=abs_path,
                 n_embd=self.n_embd,
                 n_model_layers=self.n_layers,
                 n_hc=self.n_hc,
@@ -412,11 +632,14 @@ class ControlVectorRegistry:
                 slot_name = AUTO_SLOT_NAME
             else:
                 slot_name = stem[:64]
-            self.register(slot_name, cv, source=str(gguf))
+            entry = self.register(slot_name, cv, source=abs_path)
+            entry.manifest_path = abs_path
             loaded.append(slot_name)
+        if _write_manifest and loaded:
+            self.write_sync_manifest()
         return loaded
 
-    def retune(self, name: str, tune: CvecTune) -> SlotEntry:
+    def retune(self, name: str, tune: CvecTune, *, _write_manifest: bool = True) -> SlotEntry:
         with self._lock:
             entry = self._slots.get(name)
             if entry is None:
@@ -425,10 +648,13 @@ class ControlVectorRegistry:
                 raise RuntimeError(f"control vector slot {name!r} is currently in use")
             new_cv = retune_control_vector(entry.cv, tune, device=self.device)
             entry.cv = new_cv
+            entry.manifest_tune = _merge_tune_dicts(entry.manifest_tune, tune)
             self._ensure_slot_state(entry)
+            if _write_manifest:
+                self.write_sync_manifest()
             return entry
 
-    def remove(self, name: str) -> None:
+    def remove(self, name: str, *, _write_manifest: bool = True) -> None:
         with self._lock:
             entry = self._slots.get(name)
             if entry is None:
@@ -447,6 +673,8 @@ class ControlVectorRegistry:
                 self._default_cast_name = next(
                     (k for k, v in self._slots.items() if v.cv.mode == CvecMode.CAST), None
                 )
+            if _write_manifest:
+                self.write_sync_manifest()
 
     def get(self, name: str) -> SlotEntry | None:
         with self._lock:
@@ -460,11 +688,13 @@ class ControlVectorRegistry:
         with self._lock:
             return len(self._slots) > 0
 
-    def set_default_enabled(self, enabled: bool) -> bool:
+    def set_default_enabled(self, enabled: bool, *, _write_manifest: bool = True) -> bool:
         with self._lock:
             if enabled and DEFAULT_SLOT_NAME not in self._slots and self._default_cast_name is None:
                 raise RuntimeError("no 'default' or 'auto' control vector slot loaded")
             self._default_enabled = bool(enabled)
+            if _write_manifest:
+                self.write_sync_manifest()
             return self._default_enabled
 
     @property
@@ -601,6 +831,12 @@ class ControlVectorRegistry:
                     if self._default_cast_name is not None:
                         raw_name = self._default_cast_name
                 entry = self._slots.get(raw_name)
+                if entry is None and self.sync_file is not None:
+                    self.sync_from_manifest(force=True)
+                    if raw_name == AUTO_SLOT_NAME and AUTO_SLOT_NAME not in self._slots:
+                        if self._default_cast_name is not None:
+                            raw_name = self._default_cast_name
+                    entry = self._slots.get(raw_name)
                 if entry is None:
                     raise KeyError(f"unknown control vector slot {raw_name!r}")
                 if entry.cv.mode == CvecMode.CAST:

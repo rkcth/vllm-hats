@@ -1337,6 +1337,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if outputs is not None:
                 self.postprocess_sampled(**outputs)
 
+    def vllm_cast_v3_sync(self) -> bool:
+        if self.control_vector_controller is not None:
+            return self.control_vector_controller.registry.sync_from_manifest(force=True)
+        return False
+
     def add_requests(self, scheduler_output: SchedulerOutput) -> None:
         if self.control_vector_controller is not None:
             self.control_vector_controller.on_v1_add_requests(scheduler_output)

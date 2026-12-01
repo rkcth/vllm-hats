@@ -19,6 +19,7 @@ import contextlib
 import contextvars
 import logging
 import os
+import tempfile
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -271,17 +272,37 @@ class VLLMCastV3Controller:
         return self.registry.build_batch_plan(req_ids, query_start_loc, positions[:n_tok])
 
     def on_v1_add_requests(self, scheduler_output: Any) -> None:
-        """Hook for `GPUModelRunner.add_requests(scheduler_output)`."""
+        """Hook for `GPUModelRunner.add_requests(scheduler_output)`.
+
+        Performs a cheap `st_mtime_ns` sync check against the cross-process manifest
+        so hot-uploaded / retuned slots from `APIServer` are immediately visible in
+        separate `EngineCore` processes, and NEVER raises on unknown or invalid slot
+        names (logs a warning and safely falls back to `"off"`).
+        """
         new_reqs = getattr(scheduler_output, "scheduled_new_reqs", None) or []
+        if not new_reqs:
+            return
+        # Fast stat() check (~1 us when unchanged) to pick up APIServer admin mutations
+        self.registry.sync_from_manifest()
         for req_data in new_reqs:
             req_id = str(getattr(req_data, "req_id"))
             sp = getattr(req_data, "sampling_params", None)
             selector = extract_control_vector_selector(sp)
             prompt_ids = list(getattr(req_data, "prompt_token_ids", None) or [])
-            if selector is not None or self.registry.default_enabled:
-                self.registry.add_request(req_id, selector, prompt_ids)
-            else:
-                # Register with off spec so mixed batches know req_id is unsteered
+            try:
+                if selector is not None or self.registry.default_enabled:
+                    self.registry.add_request(req_id, selector, prompt_ids)
+                else:
+                    # Register with off spec so mixed batches know req_id is unsteered
+                    self.registry.add_request(req_id, "off", prompt_ids)
+            except (KeyError, ValueError, RuntimeError) as exc:
+                logger.warning(
+                    "vllm_cast_v3: req %s requested unavailable/invalid control_vector=%r "
+                    "(%s); falling back safely to 'off' without crashing EngineCore",
+                    req_id,
+                    selector,
+                    exc,
+                )
                 self.registry.add_request(req_id, "off", prompt_ids)
 
     def on_v1_remove_request(self, req_id: str) -> None:
@@ -371,7 +392,19 @@ def attach_to_model(
     return ctrl
 
 
+def _ensure_sync_file_env() -> str:
+    """Ensure a shared cross-process sync manifest path is exported in `os.environ`
+    before vLLM spawns child `EngineCore` / worker processes."""
+    existing = os.environ.get("VLLM_CAST_V3_SYNC_FILE", "").strip()
+    if existing:
+        return existing
+    sync_path = str(Path(tempfile.gettempdir()) / f"vllm_cast_v3_sync_{os.getpid()}.json")
+    os.environ["VLLM_CAST_V3_SYNC_FILE"] = sync_path
+    return sync_path
+
+
 def _build_controller_from_env() -> VLLMCastV3Controller:
+    sync_path = _ensure_sync_file_env()
     n_hc = int(os.environ.get("VLLM_CAST_V3_HC", "1"))
     open_tok = os.environ.get("VLLM_CAST_V3_THINK_OPEN")
     close_tok = os.environ.get("VLLM_CAST_V3_THINK_CLOSE")
@@ -380,11 +413,13 @@ def _build_controller_from_env() -> VLLMCastV3Controller:
         close_token_id=int(close_tok) if close_tok else None,
         starts_open=os.environ.get("VLLM_CAST_V3_STARTS_OPEN", "0") in ("1", "true", "True"),
     )
-    registry = ControlVectorRegistry(n_hc=n_hc, default_reasoning=reasoning)
+    registry = ControlVectorRegistry(
+        n_hc=n_hc, default_reasoning=reasoning, sync_file=sync_path
+    )
 
     cvec_dir = os.environ.get("VLLM_CAST_V3_DIR", "").strip()
     if cvec_dir and Path(cvec_dir).is_dir():
-        loaded = registry.load_directory(cvec_dir)
+        loaded = registry.load_directory(cvec_dir, _write_manifest=False)
         logger.info("vllm_cast_v3: loaded %d control vector(s) from %s: %s", len(loaded), cvec_dir, loaded)
 
     cvec_files = os.environ.get("VLLM_CAST_V3_FILES", "").strip()
@@ -395,14 +430,22 @@ def _build_controller_from_env() -> VLLMCastV3Controller:
                 continue
             if "=" in spec:
                 sname, fpath = spec.split("=", 1)
-                registry.load_file(sname.strip(), fpath.strip())
+                registry.load_file(sname.strip(), fpath.strip(), _write_manifest=False)
             else:
                 p = Path(spec)
-                registry.load_file(p.stem.replace(".control-vector", ""), p)
+                registry.load_file(
+                    p.stem.replace(".control-vector", ""), p, _write_manifest=False
+                )
 
     if os.environ.get("VLLM_CAST_V3_DEFAULT", "0") in ("1", "true", "True"):
         if registry.has_any():
-            registry.set_default_enabled(True)
+            registry.set_default_enabled(True, _write_manifest=False)
+
+    # Pick up any pre-existing manifest written by APIServer, else publish initial state
+    if Path(sync_path).is_file():
+        registry.sync_from_manifest(force=True)
+    else:
+        registry.write_sync_manifest()
 
     return VLLMCastV3Controller(registry)
 
@@ -484,11 +527,15 @@ def patch_vllm_v1_runner(controller: VLLMCastV3Controller) -> bool:
                 controller.on_v1_sample_commit(ib, out.sampled_token_ids, None)
         return out
 
+    def _vllm_cast_v3_sync(self: Any) -> bool:
+        return controller.registry.sync_from_manifest(force=True)
+
     GPUModelRunner.load_model = _wrapped_load_model
     GPUModelRunner.add_requests = _wrapped_add_requests
     GPUModelRunner._remove_request = _wrapped_remove_request
     GPUModelRunner.execute_model = _wrapped_execute_model
     GPUModelRunner.sample_tokens = _wrapped_sample_tokens
+    GPUModelRunner.vllm_cast_v3_sync = _vllm_cast_v3_sync
     GPUModelRunner._vllm_cast_v3_patched = True
     logger.info("vllm_cast_v3: patched stock vLLM V1 GPUModelRunner successfully")
     return True

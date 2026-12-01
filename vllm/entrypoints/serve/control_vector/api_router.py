@@ -54,30 +54,47 @@ def parse_control_vector_header(raw_value: str) -> bool | str | list[str]:
 
 
 def apply_control_vector_header(request: object, raw_request: Request) -> JSONResponse | None:
-    """Populate `request.control_vector` from `X-Control-Vector` header when body omitted/null.
+    """Populate `request.control_vector` from `X-Control-Vector` header when body omitted/null,
+    and validate slot names against the registry if attached to `app.state`.
 
-    Returns a 400 `JSONResponse` on malformed header, or `None` on success / no-op.
+    Returns a 400 `JSONResponse` on malformed header or unknown slot, or `None` on success.
     """
-    if getattr(request, "control_vector", None) is not None:
-        return None
-    hdr = raw_request.headers.get(CONTROL_VECTOR_HEADER)
-    if hdr is None:
-        return None
-    try:
-        parsed = parse_control_vector_header(hdr)
-    except ValueError as exc:
-        return JSONResponse(
-            content={
-                "error": {
-                    "message": str(exc),
-                    "type": "invalid_request_error",
-                    "param": "X-Control-Vector",
-                    "code": 400,
-                }
-            },
-            status_code=400,
-        )
-    request.control_vector = parsed  # type: ignore[attr-defined]
+    if getattr(request, "control_vector", None) is None:
+        hdr = raw_request.headers.get(CONTROL_VECTOR_HEADER)
+        if hdr is not None:
+            try:
+                parsed = parse_control_vector_header(hdr)
+            except ValueError as exc:
+                return JSONResponse(
+                    content={
+                        "error": {
+                            "message": str(exc),
+                            "type": "invalid_request_error",
+                            "param": "X-Control-Vector",
+                            "code": 400,
+                        }
+                    },
+                    status_code=400,
+                )
+            request.control_vector = parsed  # type: ignore[attr-defined]
+
+    cv_sel = getattr(request, "control_vector", None)
+    reg = _get_registry(raw_request)
+    if cv_sel is not None and reg is not None:
+        try:
+            reg.resolve_request_spec(cv_sel)
+        except (KeyError, ValueError) as exc:
+            return JSONResponse(
+                content={
+                    "error": {
+                        "message": str(exc),
+                        "type": "invalid_request_error",
+                        "param": "control_vector",
+                        "code": 400,
+                    }
+                },
+                status_code=400,
+            )
     return None
 
 
