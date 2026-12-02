@@ -186,6 +186,8 @@ class CastBundle:
     dir_streams: int  # 1 = broadcast [D], >1 = per-stream [hc * D]
     first: int
     last: int
+    router_streams: int = 1  # 1 = stream-mean [D], >1 = full-stream [hc * D]
+    router_full_stream: bool = False  # True when router operates on full hc * D state
     think_after: int = 24
     think_ramp_start: int = 24
     think_ramp_end: int = 24
@@ -228,6 +230,13 @@ class CastBundle:
     think_exit: CastThinkExitConfig = field(default_factory=CastThinkExitConfig)
     # Optional per-effort overrides ("low", "medium", "high", "xhigh"), inheriting from `think_exit`
     think_exit_by_effort: dict[str, CastThinkExitConfig] = field(default_factory=dict)
+
+    @property
+    def n_embd(self) -> int:
+        rw = int(self.router_mu.shape[0])
+        if self.router_full_stream and self.router_streams > 1 and rw % self.router_streams == 0:
+            return rw // self.router_streams
+        return rw
 
     @property
     def has_ood(self) -> bool:
@@ -484,6 +493,8 @@ def _compute_salt(cv: ControlVector) -> int:
             sort_keys=True,
         ).encode("utf-8")
         h = _fnv1a_bytes(meta, h)
+        if c.router_full_stream:
+            h = _fnv1a_bytes(f"rfs:{c.router_streams}".encode("utf-8"), h)
         if c.ood_basis is not None:
             h = _fnv1a_bytes(c.ood_basis.cpu().numpy().tobytes(), h)
         if c.gate_w is not None:
@@ -636,16 +647,14 @@ def _load_cast(
     if not isinstance(cj, dict):
         raise ValueError(f"control vector {lbl}: mode 'cast' requires a 'cast' object in JSON")
 
+    kv_per_stream = bool(gf.kv.get("controlvector.per_stream", 0))
+
     t_mu = gf.tensor("router.mu")
     t_w = gf.tensor("router.w")
     if t_mu is None or t_w is None:
         raise ValueError(f"control vector {lbl}: CAST package missing router.mu or router.w")
-    if t_mu.ggml_type != GGML_TYPE_F32 or t_mu.n_dims != 1:
-        raise ValueError(f"control vector {lbl}: router.mu must be F32 [n_embd]")
-
-    D = int(t_mu.ne[0]) if n_embd is None else int(n_embd)
-    if t_mu.ne[0] != D:
-        raise ValueError(f"control vector {lbl}: router.mu width {t_mu.ne[0]} != {D}")
+    if t_mu.ggml_type != GGML_TYPE_F32 or t_w.ggml_type != GGML_TYPE_F32:
+        raise ValueError(f"control vector {lbl}: router.mu and router.w must be F32")
 
     R = int(cj.get("n_routes", 0))
     E = int(cj.get("n_experts", 0))
@@ -654,8 +663,80 @@ def _load_cast(
         raise ValueError(f"control vector {lbl}: cast.n_routes={R} out of 1..{K_CAST_MAX_ROUTES}")
     if not (1 <= E <= K_CAST_MAX_EXPERTS):
         raise ValueError(f"control vector {lbl}: cast.n_experts={E} out of 1..{K_CAST_MAX_EXPERTS}")
-    if t_w.ggml_type != GGML_TYPE_F32 or t_w.n_dims != 2 or t_w.ne[0] != D or t_w.ne[1] != R:
-        raise ValueError(f"control vector {lbl}: router.w must be F32 [{D}, {R}]")
+
+    # Auto-detect stream-averaged router ([D], [D, R]) vs Code-000 full-stream router
+    # ([D, hc] / [hc*D], [D, hc*R] / [hc*D, R]).
+    if t_mu.n_dims == 2:
+        D = int(t_mu.ne[0]) if n_embd is None else int(n_embd)
+        if t_mu.ne[0] != D or t_mu.ne[1] < 2:
+            raise ValueError(
+                f"control vector {lbl}: 2D router.mu must be F32 [{D}, hc] with hc >= 2"
+            )
+        mu_streams = int(t_mu.ne[1])
+        if hc_max > 1 and mu_streams != hc_max:
+            raise ValueError(
+                f"control vector {lbl}: router.mu streams {mu_streams} != hc={hc_max}"
+            )
+        hc_max = mu_streams
+        mu_full = True
+    elif t_mu.n_dims == 1:
+        if n_embd is not None:
+            D = int(n_embd)
+            if t_mu.ne[0] == D:
+                mu_full = False
+            elif t_mu.ne[0] % D == 0 and (t_mu.ne[0] // D) > 1:
+                mu_streams = int(t_mu.ne[0] // D)
+                if hc_max > 1 and mu_streams != hc_max:
+                    raise ValueError(
+                        f"control vector {lbl}: router.mu width {t_mu.ne[0]} != {D} or {hc_max * D}"
+                    )
+                hc_max = mu_streams
+                mu_full = True
+            else:
+                raise ValueError(
+                    f"control vector {lbl}: router.mu width {t_mu.ne[0]} != {D}"
+                    + (f" or {hc_max * D}" if hc_max > 1 else "")
+                )
+        else:
+            # Infer D from 1D router.mu; detect flat full-stream if direction/router.w reveal hc
+            D = int(t_mu.ne[0])
+            mu_full = False
+    else:
+        raise ValueError(
+            f"control vector {lbl}: router.mu must be F32 [n_embd], [n_embd, hc], or [hc * n_embd]"
+        )
+
+    w_avg = t_w.n_dims == 2 and t_w.ne[0] == D and t_w.ne[1] == R
+    w_full_c0 = (
+        hc_max > 1 and t_w.n_dims == 2 and t_w.ne[0] == D and t_w.ne[1] == hc_max * R
+    )
+    w_full_flat = (
+        hc_max > 1 and t_w.n_dims == 2 and t_w.ne[0] == hc_max * D and t_w.ne[1] == R
+    )
+    if not (w_avg or w_full_c0 or w_full_flat):
+        raise ValueError(
+            f"control vector {lbl}: router.w must be F32 [{D}, {R}]"
+            + (
+                f", [{D}, {hc_max * R}], or [{hc_max * D}, {R}]"
+                if hc_max > 1
+                else ""
+            )
+        )
+    w_full = w_full_c0 or w_full_flat
+    if mu_full != w_full:
+        raise ValueError(
+            f"control vector {lbl}: router.mu and router.w must both be stream-averaged or both full-stream"
+        )
+    router_full_stream = mu_full
+    router_streams = hc_max if router_full_stream else 1
+    router_w_dim = hc_max * D if router_full_stream else D
+
+    router_mu_np = gf.read_numpy_f32(t_mu).reshape(router_w_dim)
+    router_w_np = gf.read_numpy_f32(t_w).reshape(R, router_w_dim)
+    if not np.all(np.isfinite(router_mu_np)):
+        raise ValueError(f"control vector {lbl}: non-finite value in router.mu")
+    if not np.all(np.isfinite(router_w_np)):
+        raise ValueError(f"control vector {lbl}: non-finite value in router.w")
 
     router_bias_list = cj.get("router_bias", [])
     if len(router_bias_list) != R:
@@ -702,26 +783,40 @@ def _load_cast(
         if not t.name.startswith("direction."):
             raise ValueError(f"control vector {lbl}: unexpected tensor '{t.name}'")
         layer = int(t.name[10:])
-        if t.ggml_type != GGML_TYPE_F32 or t.n_dims != 2 or t.ne[1] != E:
-            raise ValueError(f"control vector {lbl}: {t.name} must be F32 [width, {E}]")
-        if t.ne[0] % D != 0:
-            raise ValueError(f"control vector {lbl}: {t.name} width {t.ne[0]} not divisible by {D}")
-        t_streams = t.ne[0] // D
+        if t.ggml_type != GGML_TYPE_F32 or t.n_dims != 2:
+            raise ValueError(
+                f"control vector {lbl}: {t.name} must be 2D F32 [width, {E}] or [{D}, hc*{E}]"
+            )
+        if t.ne[1] == E and t.ne[0] % D == 0:
+            t_streams = int(t.ne[0] // D)
+            eff_w = int(t.ne[0])
+        elif t.ne[0] == D and t.ne[1] % E == 0 and (t.ne[1] // E) > 1:
+            # Code-000 per-stream CAST layout: [n_embd, hc * E] (identical flat memory to [hc*n_embd, E])
+            t_streams = int(t.ne[1] // E)
+            eff_w = t_streams * D
+        else:
+            raise ValueError(
+                f"control vector {lbl}: {t.name} shape {list(t.ne)} incompatible with D={D}, E={E}"
+            )
         if t_streams > 1 and hc_max == 1:
             hc_max = t_streams
-        if t.ne[0] != D and t.ne[0] != hc_max * D:
+        if eff_w != D and eff_w != hc_max * D:
             raise ValueError(
-                f"control vector {lbl}: {t.name} width {t.ne[0]} != {D} or {hc_max * D}"
+                f"control vector {lbl}: {t.name} width {eff_w} != {D} or {hc_max * D}"
             )
         if cast_w == 0:
-            cast_w = t.ne[0]
-        elif t.ne[0] != cast_w:
+            cast_w = eff_w
+        elif eff_w != cast_w:
             raise ValueError(f"control vector {lbl}: {t.name} mixes broadcast and per-stream width")
         dir_layers[layer] = t
         max_seen_layer = max(max_seen_layer, layer)
 
     if not dir_layers:
         raise ValueError(f"control vector {lbl}: no direction.<l> tensors")
+    if kv_per_stream and hc_max > 1 and cast_w == D:
+        raise ValueError(
+            f"control vector {lbl}: controlvector.per_stream=1 requires per-stream direction.<l>"
+        )
 
     cast_streams = 1 if cast_w == D else hc_max
     dir_first, dir_last = min(dir_layers), max(dir_layers)
@@ -759,14 +854,25 @@ def _load_cast(
     if t_ood is not None:
         if t_ood.ggml_type not in (GGML_TYPE_F32, GGML_TYPE_F16) or t_ood.n_dims != 2:
             raise ValueError(f"control vector {lbl}: router.ood_basis must be F32/F16 2D")
-        if t_ood.ne[0] != D or not (1 <= t_ood.ne[1] <= K_CAST_MAX_OOD_RANK):
+        parsed_ood_rank = 0
+        if t_ood.ne[0] == router_w_dim and 1 <= t_ood.ne[1] <= K_CAST_MAX_OOD_RANK:
+            parsed_ood_rank = int(t_ood.ne[1])
+        elif (
+            router_full_stream
+            and t_ood.ne[0] == D
+            and t_ood.ne[1] >= hc_max
+            and (t_ood.ne[1] % hc_max) == 0
+            and (t_ood.ne[1] // hc_max) <= K_CAST_MAX_OOD_RANK
+        ):
+            parsed_ood_rank = int(t_ood.ne[1] // hc_max)
+        if parsed_ood_rank <= 0:
             raise ValueError(
-                f"control vector {lbl}: router.ood_basis must be [{D}, 1..{K_CAST_MAX_OOD_RANK}]"
+                f"control vector {lbl}: router.ood_basis must be [{router_w_dim}, 1..{K_CAST_MAX_OOD_RANK}]"
             )
         if ood_tau > 0.0:
-            ood_raw_rank = int(t_ood.ne[1])
+            ood_raw_rank = parsed_ood_rank
             ood_pad_rank = cast_ood_rank_to_bucket(ood_raw_rank)
-            ood_basis_t = gf.read_torch_f32(t_ood)  # [ood_raw_rank, D]
+            ood_basis_t = gf.read_torch_f32(t_ood).reshape(ood_raw_rank, router_w_dim)
 
     # Token gates
     has_gate_dirs = len(gd_layers) > 0
@@ -860,11 +966,16 @@ def _load_cast(
         t = dir_layers.get(l)
         if t is None:
             raise ValueError(f"control vector {lbl}: missing direction.{l}")
-        arr = gf.read_numpy_f32(t)  # [E, cast_w]
+        arr = gf.read_numpy_f32(t).reshape(E, cast_w)  # [E, cast_w]
         dir_data_np[l, :E, :] = arr * np.float32(scale)
         if has_gate_dirs and l in gd_layers:
             tg = gd_layers[l]
-            if tg.ne[0] != cast_w:
+            tg_eff_w = (
+                hc_max * D
+                if (hc_max > 1 and tg.n_dims == 2 and tg.ne[0] == D and tg.ne[1] == hc_max * K_gates)
+                else int(tg.ne[0])
+            )
+            if tg_eff_w != cast_w:
                 raise ValueError(f"control vector {lbl}: gate.dir.{l} width mismatch")
             garr = gf.read_numpy_f32(tg).reshape(K_gates, cast_w)
             dir_data_np[l, E : E + K_gates, :] = garr * np.float32(scale)
@@ -1046,6 +1157,8 @@ def _load_cast(
         n_experts=E_total,
         n_base_experts=E,
         dir_streams=cast_streams,
+        router_streams=router_streams,
+        router_full_stream=router_full_stream,
         first=first,
         last=last,
         think_after=think_after,
@@ -1059,8 +1172,8 @@ def _load_cast(
         top2_min_score=top2_min_score,
         route_names=route_names,
         expert_names=expert_names,
-        router_mu=gf.read_torch_f32(t_mu),  # [D]
-        router_w=gf.read_torch_f32(t_w),  # [R, D]
+        router_mu=torch.from_numpy(router_mu_np.copy()),  # [router_w_dim]
+        router_w=torch.from_numpy(router_w_np.copy()),  # [R, router_w_dim]
         router_bias=torch.tensor(router_bias_list, dtype=torch.float32),  # [R]
         compat_mask=compat_mask,
         route_map=torch.from_numpy(rmap_np.copy()),  # [R, 3]
@@ -1119,9 +1232,13 @@ def _load_project_or_add(
     device: torch.device | str,
 ) -> ControlVector:
     dir_tensors: dict[int, Any] = {}
+    kv_per_stream = bool(gf.kv.get("controlvector.per_stream", 0))
+    dir_tensors: dict[int, Any] = {}
     t_cond_w = None
     t_cond_mu = None
     dir_w = 0
+    inferred_2d_d = 0
+    inferred_2d_hc = 0
 
     for t in gf.tensor_list:
         if t.name == "condition.w":
@@ -1137,13 +1254,33 @@ def _load_project_or_add(
         if not t.name.startswith("direction."):
             raise ValueError(f"control vector {lbl}: unexpected tensor '{t.name}'")
         layer = int(t.name[10:])
-        if t.n_dims != 1 or t.ggml_type != GGML_TYPE_F32:
-            raise ValueError(f"control vector {lbl}: {t.name} must be 1D F32")
+        if t.ggml_type != GGML_TYPE_F32:
+            raise ValueError(f"control vector {lbl}: {t.name} must be F32")
+        if t.n_dims == 1:
+            eff_w = int(t.ne[0])
+        elif t.n_dims == 2:
+            if t.ne[1] == 1:
+                eff_w = int(t.ne[0])
+            elif n_embd is not None and hc_max > 1 and t.ne[0] == n_embd and t.ne[1] == hc_max:
+                eff_w = int(t.ne[0] * t.ne[1])
+                inferred_2d_d = int(t.ne[0])
+                inferred_2d_hc = int(t.ne[1])
+            elif n_embd is None and (hc_max == 1 or t.ne[1] == hc_max) and (kv_per_stream or hc_max > 1):
+                eff_w = int(t.ne[0] * t.ne[1])
+                inferred_2d_d = int(t.ne[0])
+                inferred_2d_hc = int(t.ne[1])
+            else:
+                raise ValueError(
+                    f"control vector {lbl}: {t.name} has multi-rank shape {list(t.ne)}; "
+                    "ABI 46 loads one direction per slot (split multi-rank bases into stacked slots)"
+                )
+        else:
+            raise ValueError(f"control vector {lbl}: {t.name} must be 1D F32 or 2D [n_embd, hc]")
         if dir_w == 0:
-            dir_w = int(t.ne[0])
-        elif int(t.ne[0]) != dir_w:
+            dir_w = eff_w
+        elif eff_w != dir_w:
             raise ValueError(
-                f"control vector {lbl}: {t.name} width {t.ne[0]} mismatches {dir_w}"
+                f"control vector {lbl}: {t.name} width {eff_w} mismatches {dir_w}"
             )
         dir_tensors[layer] = t
 
@@ -1160,7 +1297,10 @@ def _load_project_or_add(
                     f"control vector {lbl}: direction width {dir_w} != {D} (or {hc_max * D})"
                 )
     else:
-        if t_cond_mu is not None:
+        if inferred_2d_d > 0:
+            D = inferred_2d_d
+            hc_max = max(hc_max, inferred_2d_hc)
+        elif t_cond_mu is not None:
             D = int(t_cond_mu.ne[0])
             if dir_w % D == 0:
                 hc_max = max(hc_max, dir_w // D)
@@ -1168,6 +1308,11 @@ def _load_project_or_add(
             D = dir_w // hc_max
         else:
             D = dir_w
+
+    if kv_per_stream and hc_max > 1 and dir_w == D:
+        raise ValueError(
+            f"control vector {lbl}: controlvector.per_stream=1 requires per-stream direction.<l>"
+        )
 
     streams = 1 if dir_w == D else hc_max
     dir_first, dir_last = min(dir_tensors), max(dir_tensors)

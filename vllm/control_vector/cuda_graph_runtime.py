@@ -136,10 +136,12 @@ class StaticBatchBuffers:
         self.cast_has_ood: bool = False
         self.cast_ood_max_dist: float = 0.0
         self.cast_has_steer_geom: bool = False
+        self.cast_router_full_stream: bool = False
         self.cast_n_gates: int = 0
 
         # CAST device tensors (allocated in sync_weight_banks)
         self.cast_router_mu: torch.Tensor | None = None
+        self.cast_gate_mu: torch.Tensor | None = None
         self.cast_router_w: torch.Tensor | None = None
         self.cast_router_bias: torch.Tensor | None = None
         self.cast_compat_mask: torch.Tensor | None = None
@@ -242,8 +244,13 @@ class StaticBatchBuffers:
             self.cast_has_ood = b.has_ood
             self.cast_ood_max_dist = float(b.ood_max_dist)
             self.cast_has_steer_geom = b.has_steer_geom
+            self.cast_router_full_stream = bool(b.router_full_stream) and hc > 1
 
             self.cast_router_mu = b.router_mu.to(device=dev, dtype=torch.float64).contiguous()
+            if self.cast_router_full_stream and self.cast_router_mu.numel() == hc * D:
+                self.cast_gate_mu = self.cast_router_mu.reshape(hc, D).mean(dim=0).contiguous()
+            else:
+                self.cast_gate_mu = self.cast_router_mu
             self.cast_router_w = b.router_w.to(device=dev, dtype=torch.float64).contiguous()
             self.cast_router_bias = b.router_bias.to(device=dev, dtype=torch.float64).contiguous()
             self.cast_compat_mask = torch.tensor(
@@ -708,8 +715,11 @@ def _static_hc_cast_route_and_gates(
     assert buf.cast_router_bias is not None and buf.cast_compat_mask is not None
 
     # Shared fp64 centered & unit-normalized representation (exact libref parity!)
-    h_avg = h_view.to(torch.float64).mean(dim=1)  # [T, D]
-    mean_h = h_avg - buf.cast_router_mu.unsqueeze(0)
+    if buf.cast_router_full_stream and hc > 1:
+        h_feat = h_view.to(torch.float64).reshape(T, hc * D)  # [T, hc * D]
+    else:
+        h_feat = h_view.to(torch.float64).mean(dim=1)  # [T, D]
+    mean_h = h_feat - buf.cast_router_mu.unsqueeze(0)
     ss = (mean_h * mean_h).sum(dim=-1, keepdim=True)
     inv_norm = torch.rsqrt(ss + 1e-12)
 
@@ -821,8 +831,15 @@ def _static_hc_cast_route_and_gates(
     assert buf.cast_gate_threshold is not None
 
     post_tool = (flags & 0x20) != 0
+    if buf.cast_router_full_stream and hc > 1:
+        assert buf.cast_gate_mu is not None
+        g_mean_h = h_view.to(torch.float64).mean(dim=1) - buf.cast_gate_mu.unsqueeze(0)
+        g_inv_norm = torch.rsqrt((g_mean_h * g_mean_h).sum(dim=-1, keepdim=True) + 1e-12)
+    else:
+        g_mean_h = mean_h
+        g_inv_norm = inv_norm
     raw_g = (
-        (mean_h.unsqueeze(1) * buf.cast_gate_w.unsqueeze(0)).sum(dim=-1) * inv_norm
+        (g_mean_h.unsqueeze(1) * buf.cast_gate_w.unsqueeze(0)).sum(dim=-1) * g_inv_norm
         + buf.cast_gate_bias.unsqueeze(0)
     ).to(torch.float32)  # [T, K]
 

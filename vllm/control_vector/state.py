@@ -764,6 +764,8 @@ class ControlVectorRegistry:
                         "router_layer": c.router_layer,
                         "n_routes": c.n_routes,
                         "n_experts": c.n_experts,
+                        "router_streams": c.router_streams,
+                        "router_full_stream": c.router_full_stream,
                         "per_token_route": c.per_token_route,
                         "has_ood": c.has_ood,
                         "ood_rank": c.ood_raw_rank,

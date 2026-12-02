@@ -95,7 +95,7 @@ def hc_cast_route(
         use_fp64_accum: Optional fp64 accumulation (default fp32 for GPU speed; fp32 stays < 1e-6 vs libref).
     """
     rows = h.shape[0]
-    D = bundle.router_mu.shape[0]
+    D = bundle.n_embd
     R = bundle.n_routes
     device = h.device
     accum_dtype = torch.float64 if use_fp64_accum else torch.float32
@@ -140,13 +140,17 @@ def hc_cast_route(
     # Radiance libref's exact double-precision normalization & OOD distance with zero
     # batch-size GEMM/GEMV drift and negligible compute cost.
     accum_dtype = torch.float64
-    h_sel = h[elig_idx].reshape(-1, hc, D).to(accum_dtype)
-    h_avg = h_sel.mean(dim=1)  # [M, D]
+    full_stream = bool(bundle.router_full_stream) and hc > 1
+    if full_stream:
+        h_feat = h[elig_idx].reshape(-1, hc * D).to(accum_dtype)  # [M, hc * D]
+    else:
+        h_sel = h[elig_idx].reshape(-1, hc, D).to(accum_dtype)
+        h_feat = h_sel.mean(dim=1)  # [M, D]
     mu = bundle.router_mu.to(device=device, dtype=accum_dtype)
-    mean_h = h_avg - mu
+    mean_h = h_feat - mu
     ss = (mean_h * mean_h).sum(dim=-1, keepdim=True)  # [M, 1]
     inv_norm = torch.rsqrt(ss + 1e-12)
-    z = mean_h * inv_norm  # [M, D]
+    z = mean_h * inv_norm  # [M, rw]
 
     M = z.shape[0]
     ood_abstain = torch.zeros((M,), dtype=torch.bool, device=device)
@@ -278,7 +282,7 @@ def hc_token_gate_eval(
         Phase-ineligible rows have `NaN` in `row_scores` and `0.0` in `row_u`.
     """
     rows = h.shape[0]
-    D = bundle.router_mu.shape[0]
+    D = bundle.n_embd
     device = h.device
     accum_dtype = torch.float64 if use_fp64_accum else torch.float32
     K_active = min(len(bundle.gates), n_gates_stride, K_CAST_MAX_TOKEN_GATES)
@@ -312,6 +316,8 @@ def hc_token_gate_eval(
         h_sel = h[e_idx].reshape(-1, hc, D).to(probe_dtype)
         h_avg = h_sel.mean(dim=1)
         mu = bundle.router_mu.to(device=device, dtype=probe_dtype)
+        if bool(bundle.router_full_stream) and hc > 1 and mu.numel() == hc * D:
+            mu = mu.reshape(hc, D).mean(dim=0)
         mean_h = h_avg - mu
         ss = (mean_h * mean_h).sum(dim=-1, keepdim=True)
         inv_norm = torch.rsqrt(ss + 1e-12)
@@ -513,7 +519,7 @@ def hc_cast_add(
         can preserve bit-exact unmodified rows.
     """
     rows = h.shape[0]
-    D = bundle.router_mu.shape[0]
+    D = bundle.n_embd
     device = h.device
     orig_dtype = h.dtype
     accum_dtype = torch.float64 if use_fp64_accum else torch.float32
