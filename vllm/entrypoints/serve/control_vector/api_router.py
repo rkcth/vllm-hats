@@ -245,3 +245,28 @@ def attach_router(app: FastAPI) -> None:
         return JSONResponse(reg.summary_dict())
 
     app.include_router(router)
+    from vllm.control_vector.openai_middleware import ControlVectorOpenAIMiddleware
+    from vllm.control_vector.ttc import TtcConfig, ttc_parse_effort_n, ttc_parse_mode
+
+    cv_cfg = getattr(app.state, "control_vector_config", None)
+    if cv_cfg is not None:
+        ttc_cfg = TtcConfig(
+            mode=ttc_parse_mode(str(getattr(cv_cfg, "ttc_default_mode", "off")))
+            or TtcConfig.from_env().mode,
+            max_n=max(1, min(16, int(getattr(cv_cfg, "ttc_max_n", 1)))),
+            elastic=bool(getattr(cv_cfg, "ttc_elastic", True)),
+            early_cancel=bool(getattr(cv_cfg, "ttc_early_cancel", True)),
+            effort_n=(
+                ttc_parse_effort_n(str(cv_cfg.ttc_effort_n))
+                if getattr(cv_cfg, "ttc_effort_n", "")
+                else {}
+            ),
+            max_ttc_seqs=max(0, int(getattr(cv_cfg, "max_ttc_seqs", 0))),
+        )
+    else:
+        ttc_cfg = TtcConfig.from_env()
+    app.add_middleware(
+        ControlVectorOpenAIMiddleware,
+        registry=getattr(app.state, "control_vector_registry", None),
+        ttc_config=ttc_cfg,
+    )

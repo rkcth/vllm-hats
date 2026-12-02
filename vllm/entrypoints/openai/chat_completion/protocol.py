@@ -577,6 +577,14 @@ class ChatCompletionRequest(OpenAIBaseModel):
         ),
     )
 
+    ttc: bool | dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Optional native KV-shared parallel Test-Time Compute overrides "
+            "(e.g. {'n': 3, 'mode': 'auto', 'elastic': true, 'early_cancel': true})."
+        ),
+    )
+
     repetition_detection: RepetitionDetectionParams | None = Field(
         default=None,
         description="Parameters for detecting repetitive N-gram patterns "
@@ -827,6 +835,10 @@ class ChatCompletionRequest(OpenAIBaseModel):
         if self.ec_transfer_params:
             # Pass in ec_transfer_params via extra_args
             extra_args["ec_transfer_params"] = self.ec_transfer_params
+        if getattr(self, "reasoning_effort", None):
+            extra_args.setdefault(
+                "reasoning_effort", str(self.reasoning_effort).strip().lower()
+            )
         return SamplingParams.from_optional(
             n=self.n,
             **sampling_params,

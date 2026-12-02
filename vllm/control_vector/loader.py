@@ -224,8 +224,10 @@ class CastBundle:
     gates: list[CastTokenGateConfig] = field(default_factory=list)
     gate_w: torch.Tensor | None = None  # [K, D] fp32
 
-    # CAST v3+ Stage-2 Zero-KV `</think>` sampler logit-bias exit (Radiance 1ea54785)
+    # CAST v3+ Stage-2 Zero-KV `</think>` sampler logit-bias exit (Radiance 1ea54785 / PR #772)
     think_exit: CastThinkExitConfig = field(default_factory=CastThinkExitConfig)
+    # Optional per-effort overrides ("low", "medium", "high", "xhigh"), inheriting from `think_exit`
+    think_exit_by_effort: dict[str, CastThinkExitConfig] = field(default_factory=dict)
 
     @property
     def has_ood(self) -> bool:
@@ -237,7 +239,23 @@ class CastBundle:
 
     @property
     def has_think_exit(self) -> bool:
-        return self.think_exit.enabled and self.think_exit.bias_max > 0.0
+        if self.think_exit.enabled and self.think_exit.bias_max > 0.0:
+            return True
+        return any(
+            cfg.enabled and cfg.bias_max > 0.0 for cfg in self.think_exit_by_effort.values()
+        )
+
+    def think_exit_for_effort(self, effort: str | None) -> CastThinkExitConfig:
+        """Resolve active Stage-2 `</think>` exit config for `reasoning_effort` (case-insensitive).
+
+        Falls back cleanly to base `self.think_exit` when `effort` is empty or unmapped.
+        """
+        if effort and self.think_exit_by_effort:
+            key = effort.strip().lower()
+            found = self.think_exit_by_effort.get(key)
+            if found is not None:
+                return found
+        return self.think_exit
 
     def to(self, device: torch.device | str) -> "CastBundle":
         dev = torch.device(device)
@@ -460,7 +478,8 @@ def _compute_salt(cv: ControlVector) -> int:
                 "ood": [c.ood_rank, c.ood_max_dist],
                 "ptt": c.post_tool_token,
                 "gates": [g.__dict__ for g in c.gates],
-                "te": c.think_exit.__dict__ if c.think_exit.enabled else None,
+                # Stage-2 zero-KV </think> exit (base & per-effort) is purely sampler-side
+                # and deliberately leaves prefix-cache salt invariant (Radiance PR #772).
             },
             sort_keys=True,
         ).encode("utf-8")
@@ -898,78 +917,128 @@ def _load_cast(
         explicit_compat=cj.get("top2_compat") if "top2_compat" in cj else None,
     )
 
-    # Stage-2 Zero-KV `</think>` sampler exit config (1-to-1 with Radiance 1ea54785)
-    think_exit = CastThinkExitConfig()
-    if "think_exit" in cj:
-        te = cj["think_exit"]
-        if not isinstance(te, dict):
-            raise ValueError(f"control vector {lbl}: cast.think_exit must be a JSON object")
-        if "enabled" in te:
-            if not isinstance(te["enabled"], bool):
-                raise ValueError(f"control vector {lbl}: cast.think_exit.enabled must be boolean")
-            think_exit.enabled = te["enabled"]
+    # Stage-2 Zero-KV `</think>` sampler exit config (1-to-1 with Radiance 1ea54785 & PR #772)
+    def _parse_think_exit_obj(
+        te_obj: Any,
+        pfx: str,
+        base_cfg: CastThinkExitConfig,
+        base_pid_full_set: bool,
+    ) -> tuple[CastThinkExitConfig, bool]:
+        if not isinstance(te_obj, dict):
+            raise ValueError(f"control vector {lbl}: {pfx} must be a JSON object")
+        cfg = CastThinkExitConfig(
+            enabled=base_cfg.enabled,
+            think_close_token=base_cfg.think_close_token,
+            min_think_tokens=base_cfg.min_think_tokens,
+            pid_gate_index=base_cfg.pid_gate_index,
+            pid_threshold=base_cfg.pid_threshold,
+            pid_full=base_cfg.pid_full,
+            max_think_tokens=base_cfg.max_think_tokens,
+            reserve_output_tokens=base_cfg.reserve_output_tokens,
+            ramp_tokens=base_cfg.ramp_tokens,
+            bias_start=base_cfg.bias_start,
+            bias_max=base_cfg.bias_max,
+        )
+        if "enabled" in te_obj and te_obj["enabled"] is not None:
+            if not isinstance(te_obj["enabled"], bool):
+                raise ValueError(f"control vector {lbl}: {pfx}.enabled must be boolean")
+            cfg.enabled = te_obj["enabled"]
 
         def _read_te_int(k1: str, k2: str | None, lo: int, hi: int, default: int) -> int:
-            raw = te.get(k1)
+            raw = te_obj.get(k1)
             if raw is None and k2 is not None:
-                raw = te.get(k2)
+                raw = te_obj.get(k2)
             if raw is None:
                 return default
             if isinstance(raw, bool) or not isinstance(raw, int):
-                raise ValueError(f"control vector {lbl}: cast.think_exit.{k1} must be an integer")
+                raise ValueError(f"control vector {lbl}: {pfx}.{k1} must be an integer")
             if not (lo <= raw <= hi):
-                raise ValueError(f"control vector {lbl}: cast.think_exit.{k1} out of range")
+                raise ValueError(f"control vector {lbl}: {pfx}.{k1} out of range")
             return int(raw)
 
-        def _read_te_flt(k1: str, k2: str | None, lo: float, hi: float, default: float) -> tuple[float, bool]:
-            raw = te.get(k1)
+        def _read_te_flt(
+            k1: str, k2: str | None, lo: float, hi: float, default: float
+        ) -> tuple[float, bool]:
+            raw = te_obj.get(k1)
             if raw is None and k2 is not None:
-                raw = te.get(k2)
+                raw = te_obj.get(k2)
             if raw is None:
                 return default, False
             if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-                raise ValueError(f"control vector {lbl}: cast.think_exit.{k1} must be a number")
+                raise ValueError(f"control vector {lbl}: {pfx}.{k1} must be a number")
             val = float(raw)
             if not math.isfinite(val) or not (lo <= val <= hi):
-                raise ValueError(f"control vector {lbl}: cast.think_exit.{k1} out of range")
+                raise ValueError(f"control vector {lbl}: {pfx}.{k1} out of range")
             return val, True
 
-        think_exit.think_close_token = _read_te_int(
-            "think_close_token", "think_close_token_id", -1, 10_000_000, think_exit.think_close_token
+        cfg.think_close_token = _read_te_int(
+            "think_close_token", "think_close_token_id", -1, 10_000_000, cfg.think_close_token
         )
-        think_exit.min_think_tokens = _read_te_int(
-            "min_think_tokens", None, 0, 1_048_576, think_exit.min_think_tokens
+        cfg.min_think_tokens = _read_te_int(
+            "min_think_tokens", None, 0, 1_048_576, cfg.min_think_tokens
         )
-        think_exit.pid_gate_index = _read_te_int(
-            "pid_gate_index", None, -1, K_CAST_MAX_TOKEN_GATES - 1, think_exit.pid_gate_index
+        cfg.pid_gate_index = _read_te_int(
+            "pid_gate_index", None, -1, K_CAST_MAX_TOKEN_GATES - 1, cfg.pid_gate_index
         )
-        think_exit.pid_threshold, _ = _read_te_flt(
-            "pid_threshold", "pid_u_threshold", 0.0, 100.0, think_exit.pid_threshold
+        cfg.pid_threshold, _ = _read_te_flt(
+            "pid_threshold", "pid_u_threshold", 0.0, 100.0, cfg.pid_threshold
         )
-        think_exit.pid_full, pid_full_set = _read_te_flt(
-            "pid_full", None, 0.0, 100.0, think_exit.pid_full
+        cfg.pid_full, local_pid_full_set = _read_te_flt(
+            "pid_full", None, 0.0, 100.0, cfg.pid_full
         )
-        think_exit.max_think_tokens = _read_te_int(
-            "max_think_tokens", "soft_think_budget", 0, 1_048_576, think_exit.max_think_tokens
+        cfg.max_think_tokens = _read_te_int(
+            "max_think_tokens", "soft_think_budget", 0, 1_048_576, cfg.max_think_tokens
         )
-        think_exit.reserve_output_tokens = _read_te_int(
-            "reserve_output_tokens", None, 0, 1_048_576, think_exit.reserve_output_tokens
+        cfg.reserve_output_tokens = _read_te_int(
+            "reserve_output_tokens", None, 0, 1_048_576, cfg.reserve_output_tokens
         )
-        think_exit.ramp_tokens = _read_te_int(
-            "ramp_tokens", None, 1, 1_048_576, think_exit.ramp_tokens
+        cfg.ramp_tokens = _read_te_int(
+            "ramp_tokens", None, 1, 1_048_576, cfg.ramp_tokens
         )
-        think_exit.bias_start, _ = _read_te_flt(
-            "bias_start", "base_boost", 0.0, 100.0, think_exit.bias_start
+        cfg.bias_start, _ = _read_te_flt(
+            "bias_start", "base_boost", 0.0, 100.0, cfg.bias_start
         )
-        think_exit.bias_max, _ = _read_te_flt(
-            "bias_max", "max_boost", 0.0, 100.0, think_exit.bias_max
+        cfg.bias_max, _ = _read_te_flt(
+            "bias_max", "max_boost", 0.0, 100.0, cfg.bias_max
         )
-        if not pid_full_set and 0 <= think_exit.pid_gate_index < len(gates):
-            # Default pid_full to gate's u_max when not explicitly specified
-            g_umax = gates[think_exit.pid_gate_index].u_max
-            if g_umax > think_exit.pid_threshold:
-                think_exit.pid_full = g_umax
-        think_exit.sanitize()
+        if cfg.bias_max < cfg.bias_start:
+            raise ValueError(f"control vector {lbl}: {pfx}.bias_max must be >= bias_start")
+        return cfg, (base_pid_full_set or local_pid_full_set)
+
+    def _finalize_think_exit(cfg: CastThinkExitConfig, pid_full_set: bool) -> CastThinkExitConfig:
+        if not pid_full_set and 0 <= cfg.pid_gate_index < len(gates):
+            g_umax = gates[cfg.pid_gate_index].u_max
+            if math.isfinite(g_umax) and g_umax > cfg.pid_threshold:
+                cfg.pid_full = g_umax
+        return cfg.sanitize()
+
+    think_exit = CastThinkExitConfig()
+    base_pid_full_set = False
+    if "think_exit" in cj and cj["think_exit"] is not None:
+        think_exit, base_pid_full_set = _parse_think_exit_obj(
+            cj["think_exit"], "cast.think_exit", think_exit, False
+        )
+
+    think_exit_by_effort: dict[str, CastThinkExitConfig] = {}
+    if "think_exit_by_effort" in cj and cj["think_exit_by_effort"] is not None:
+        tebe = cj["think_exit_by_effort"]
+        if not isinstance(tebe, dict):
+            raise ValueError(
+                f"control vector {lbl}: cast.think_exit_by_effort must be a JSON object"
+            )
+        for raw_key, eff_obj in tebe.items():
+            ek = str(raw_key).strip().lower()
+            if ek not in ("low", "medium", "high", "xhigh"):
+                raise ValueError(
+                    f"control vector {lbl}: cast.think_exit_by_effort key '{raw_key}' "
+                    "must be one of low, medium, high, xhigh"
+                )
+            eff_cfg, eff_pid_full_set = _parse_think_exit_obj(
+                eff_obj, f"cast.think_exit_by_effort.{ek}", think_exit, base_pid_full_set
+            )
+            think_exit_by_effort[ek] = _finalize_think_exit(eff_cfg, eff_pid_full_set)
+
+    think_exit = _finalize_think_exit(think_exit, base_pid_full_set)
 
     bundle = CastBundle(
         router_layer=rl,
@@ -1007,6 +1076,7 @@ def _load_cast(
         gates=gates,
         gate_w=gate_w_t,
         think_exit=think_exit,
+        think_exit_by_effort=think_exit_by_effort,
     )
 
     scales = torch.zeros(n_layers, dtype=torch.float32)

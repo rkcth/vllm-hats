@@ -284,8 +284,12 @@ class VLLMCastV3Controller:
         if active is None:
             self.think_exit_processor = None
             return None
-        _slot_name, te_cfg, _bundle = active
-        self.think_exit_processor = ThinkExitLogitsProcessor(te_cfg, self.registry)
+        _slot_name, te_cfg, bundle = active
+        self.think_exit_processor = ThinkExitLogitsProcessor(
+            te_cfg,
+            self.registry,
+            think_exit_by_effort=bundle.think_exit_by_effort,
+        )
         return self.think_exit_processor
 
     def sync_static_banks(self) -> None:
@@ -416,16 +420,25 @@ class VLLMCastV3Controller:
             sp = getattr(req_data, "sampling_params", None)
             selector = extract_control_vector_selector(sp)
             max_tokens = int(getattr(sp, "max_tokens", 0) or 0) if sp is not None else 0
+            reasoning_effort = extract_reasoning_effort(sp)
             prompt_ids = list(getattr(req_data, "prompt_token_ids", None) or [])
             try:
                 if selector is not None or self.registry.default_enabled:
                     self.registry.add_request(
-                        req_id, selector, prompt_ids, max_tokens=max_tokens
+                        req_id,
+                        selector,
+                        prompt_ids,
+                        max_tokens=max_tokens,
+                        reasoning_effort=reasoning_effort,
                     )
                 else:
                     # Register with off spec so mixed batches know req_id is unsteered
                     self.registry.add_request(
-                        req_id, "off", prompt_ids, max_tokens=max_tokens
+                        req_id,
+                        "off",
+                        prompt_ids,
+                        max_tokens=max_tokens,
+                        reasoning_effort=reasoning_effort,
                     )
             except (KeyError, ValueError, RuntimeError) as exc:
                 logger.warning(
@@ -435,7 +448,13 @@ class VLLMCastV3Controller:
                     selector,
                     exc,
                 )
-                self.registry.add_request(req_id, "off", prompt_ids, max_tokens=max_tokens)
+                self.registry.add_request(
+                    req_id,
+                    "off",
+                    prompt_ids,
+                    max_tokens=max_tokens,
+                    reasoning_effort=reasoning_effort,
+                )
 
     def on_v1_remove_request(self, req_id: str) -> None:
         self.registry.remove_request(str(req_id))
@@ -527,6 +546,21 @@ def extract_control_vector_selector(sampling_params: Any) -> Any:
     if isinstance(extra, dict) and "control_vector" in extra:
         return extra["control_vector"]
     return None
+
+
+def extract_reasoning_effort(sampling_params: Any) -> str:
+    """Extract normalized `reasoning_effort` (`low`/`medium`/`high`/`xhigh`) from SamplingParams."""
+    if sampling_params is None:
+        return ""
+    direct = getattr(sampling_params, "reasoning_effort", None)
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip().lower()
+    extra = getattr(sampling_params, "extra_args", None)
+    if isinstance(extra, dict):
+        re_val = extra.get("reasoning_effort")
+        if isinstance(re_val, str) and re_val.strip():
+            return re_val.strip().lower()
+    return ""
 
 
 def attach_to_model(

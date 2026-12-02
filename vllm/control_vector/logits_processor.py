@@ -210,11 +210,17 @@ class ThinkExitLogitsProcessor:
         *,
         req_id: str | None = None,
         think_close_token_id: int | None = None,
+        think_exit_by_effort: dict[str, CastThinkExitConfig] | None = None,
     ) -> None:
         self.config = config
         self.registry = registry
         self.req_id = req_id
         self._override_close_token_id = think_close_token_id
+        self.think_exit_by_effort: dict[str, CastThinkExitConfig] = (
+            {str(k).strip().lower(): v for k, v in think_exit_by_effort.items()}
+            if think_exit_by_effort
+            else {}
+        )
         # V1/V2 slot mapping: req_slot_idx -> req_id (populated by add_request)
         self._slot_to_req_id: dict[int, str] = {}
         self._slot_enabled: dict[int, bool] = {}
@@ -222,13 +228,42 @@ class ThinkExitLogitsProcessor:
     @property
     def enabled(self) -> bool:
         if isinstance(self.config, CastThinkExitConfig):
-            return bool(self.config.enabled)
+            if self.config.enabled:
+                return True
+            return any(ec.enabled for ec in self.think_exit_by_effort.values())
         return True
+
+    def resolve_cast_config(
+        self,
+        req_id: str | None = None,
+        effort_override: str | None = None,
+    ) -> CastThinkExitConfig:
+        """Resolve per-request `CastThinkExitConfig` honoring `think_exit_by_effort`."""
+        assert isinstance(self.config, CastThinkExitConfig)
+        st = self.registry.get_request(req_id) if (self.registry is not None and req_id) else None
+        effort = (
+            effort_override
+            if effort_override is not None
+            else (st.reasoning_effort if st is not None else "")
+        )
+        # Prefer the request's active CAST bundle mapping if present
+        if st is not None and st.spec.use_cast and st.spec.cast_slot_name and self.registry is not None:
+            entry = self.registry.get(st.spec.cast_slot_name)
+            if entry is not None and entry.cv.cast is not None:
+                return entry.cv.cast.think_exit_for_effort(effort)
+        if effort and self.think_exit_by_effort:
+            found = self.think_exit_by_effort.get(effort.strip().lower())
+            if found is not None:
+                return found
+        return self.config
 
     def resolve_close_token_id(self, req_id: str | None = None) -> int:
         if self._override_close_token_id is not None and self._override_close_token_id >= 0:
             return int(self._override_close_token_id)
         if isinstance(self.config, CastThinkExitConfig):
+            eff_cfg = self.resolve_cast_config(req_id)
+            if eff_cfg.think_close_token >= 0:
+                return int(eff_cfg.think_close_token)
             if self.config.think_close_token >= 0:
                 return int(self.config.think_close_token)
         else:
@@ -250,7 +285,8 @@ class ThinkExitLogitsProcessor:
         output_tokens: list[int] | None = None,
         req_max_tokens_override: int | None = None,
     ) -> tuple[float, bool]:
-        if not cfg.enabled:
+        eff_cfg = self.resolve_cast_config(req_id)
+        if not eff_cfg.enabled:
             return 0.0, False
         st = self.registry.get_request(req_id) if (self.registry is not None and req_id) else None
         close_tok = self.resolve_close_token_id(req_id)
@@ -270,21 +306,21 @@ class ThinkExitLogitsProcessor:
             )
             pid_u = 0.0
             pid_u_max = 1.0
-            if cfg.pid_gate_index >= 0 and self.registry is not None:
+            if eff_cfg.pid_gate_index >= 0 and self.registry is not None:
                 cast_name = st.spec.cast_slot_name
                 entry = self.registry.get(cast_name)
                 if entry is not None and entry.cv.cast is not None:
                     gates = entry.cv.cast.gates
-                    if 0 <= cfg.pid_gate_index < len(gates):
-                        pid_u_max = float(gates[cfg.pid_gate_index].u_max)
+                    if 0 <= eff_cfg.pid_gate_index < len(gates):
+                        pid_u_max = float(gates[eff_cfg.pid_gate_index].u_max)
                 # Prefer committed pid_last_u[card, k], fall back to st.last_pid_u
                 if cast_name in self.registry._cast_pid_last_u:
                     lu = self.registry._cast_pid_last_u[cast_name]
-                    if 0 <= st.card < lu.shape[0] and 0 <= cfg.pid_gate_index < lu.shape[1]:
-                        pid_u = float(lu[st.card, cfg.pid_gate_index].item())
+                    if 0 <= st.card < lu.shape[0] and 0 <= eff_cfg.pid_gate_index < lu.shape[1]:
+                        pid_u = float(lu[st.card, eff_cfg.pid_gate_index].item())
                 if pid_u == 0.0 and st.last_pid_u is not None and st.last_pid_u.numel() > 0:
-                    if 0 <= cfg.pid_gate_index < st.last_pid_u.shape[-1]:
-                        pid_u = float(st.last_pid_u[-1, cfg.pid_gate_index].item())
+                    if 0 <= eff_cfg.pid_gate_index < st.last_pid_u.shape[-1]:
+                        pid_u = float(st.last_pid_u[-1, eff_cfg.pid_gate_index].item())
         else:
             if output_tokens is None:
                 return 0.0, False
@@ -297,7 +333,7 @@ class ThinkExitLogitsProcessor:
             pid_u_max = 1.0
 
         boost = cast_think_exit_boost(
-            cfg,
+            eff_cfg,
             in_think=True,
             t_think=t_think,
             pid_u=pid_u,

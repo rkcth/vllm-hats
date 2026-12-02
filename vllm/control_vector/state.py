@@ -101,6 +101,7 @@ class RequestState:
     output_token_ids: list[int] = field(default_factory=list)
     reasoning: ReasoningConfig = field(default_factory=ReasoningConfig)
     req_max_tokens: int = 0
+    reasoning_effort: str = ""
 
     # Cached reasoning phase state updated strictly on committed tokens:
     in_think: bool = False
@@ -789,6 +790,28 @@ class ControlVectorRegistry:
                             if c.has_think_exit
                             else {"enabled": False}
                         ),
+                        **(
+                            {
+                                "think_exit_by_effort": {
+                                    ek: {
+                                        "enabled": ec.enabled,
+                                        "think_close_token": ec.think_close_token,
+                                        "min_think_tokens": ec.min_think_tokens,
+                                        "pid_gate_index": ec.pid_gate_index,
+                                        "pid_threshold": ec.pid_threshold,
+                                        "pid_full": ec.pid_full,
+                                        "max_think_tokens": ec.max_think_tokens,
+                                        "reserve_output_tokens": ec.reserve_output_tokens,
+                                        "ramp_tokens": ec.ramp_tokens,
+                                        "bias_start": ec.bias_start,
+                                        "bias_max": ec.bias_max,
+                                    }
+                                    for ek, ec in c.think_exit_by_effort.items()
+                                }
+                            }
+                            if c.think_exit_by_effort
+                            else {}
+                        ),
                     }
                 items.append(rec)
             return {
@@ -896,6 +919,7 @@ class ControlVectorRegistry:
         *,
         reasoning: ReasoningConfig | None = None,
         max_tokens: int = 0,
+        reasoning_effort: str = "",
     ) -> RequestState:
         """Allocate an isolated sequence slot (`card`) and reset all per-slot state."""
         with self._lock:
@@ -928,6 +952,7 @@ class ControlVectorRegistry:
                 prompt_token_ids=list(prompt_token_ids),
                 reasoning=reasoning or self.default_reasoning,
                 req_max_tokens=max(0, int(max_tokens or 0)),
+                reasoning_effort=str(reasoning_effort or "").strip().lower(),
             )
             self._reqs[req_id] = st
             return st
