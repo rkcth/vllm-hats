@@ -131,6 +131,51 @@ class CastTokenGateConfig:
 
 
 @dataclass
+class CastThinkExitConfig:
+    """Stage-2 Zero-KV `</think>` sampler logit-bias exit (100% 1-to-1 with Radiance `1ea54785`).
+
+    Default `enabled=False` (0% overhead when off). Operates purely on sampler logits
+    while `in_think and t_think >= min_think_tokens` using committed Leaky-PID `u`,
+    `max_think_tokens`, and/or adaptive `reserve_output_tokens` relative to each
+    request's `max_tokens`. Never mutates hidden states or KV cache and never
+    overrides `-inf` grammar masks.
+    """
+
+    enabled: bool = False
+    think_close_token: int = -1
+    min_think_tokens: int = 2048
+    pid_gate_index: int = 0
+    pid_threshold: float = 0.15
+    pid_full: float = 1.0
+    max_think_tokens: int = 0
+    reserve_output_tokens: int = 0
+    ramp_tokens: int = 256
+    bias_start: float = 2.0
+    bias_max: float = 15.0
+
+    def sanitize(self) -> "CastThinkExitConfig":
+        if self.min_think_tokens < 0:
+            self.min_think_tokens = 0
+        if self.pid_gate_index < -1 or self.pid_gate_index >= K_CAST_MAX_TOKEN_GATES:
+            self.pid_gate_index = -1
+        if not math.isfinite(self.pid_threshold) or self.pid_threshold < 0.0:
+            self.pid_threshold = 0.0
+        if not math.isfinite(self.pid_full) or self.pid_full <= self.pid_threshold:
+            self.pid_full = self.pid_threshold + 1.0
+        if self.max_think_tokens < 0:
+            self.max_think_tokens = 0
+        if self.reserve_output_tokens < 0:
+            self.reserve_output_tokens = 0
+        if self.ramp_tokens < 1:
+            self.ramp_tokens = 1
+        if not math.isfinite(self.bias_start) or self.bias_start < 0.0:
+            self.bias_start = 0.0
+        if not math.isfinite(self.bias_max) or self.bias_max < self.bias_start:
+            self.bias_max = self.bias_start
+        return self
+
+
+@dataclass
 class CastBundle:
     """Loaded CAST v1/v2/v3+ routing, OOD, expert steering, and PID gate tables."""
 
@@ -179,6 +224,9 @@ class CastBundle:
     gates: list[CastTokenGateConfig] = field(default_factory=list)
     gate_w: torch.Tensor | None = None  # [K, D] fp32
 
+    # CAST v3+ Stage-2 Zero-KV `</think>` sampler logit-bias exit (Radiance 1ea54785)
+    think_exit: CastThinkExitConfig = field(default_factory=CastThinkExitConfig)
+
     @property
     def has_ood(self) -> bool:
         return self.ood_rank > 0 and self.ood_max_dist > 0.0 and self.ood_basis is not None
@@ -186,6 +234,10 @@ class CastBundle:
     @property
     def has_gates(self) -> bool:
         return len(self.gates) > 0 and self.gate_w is not None
+
+    @property
+    def has_think_exit(self) -> bool:
+        return self.think_exit.enabled and self.think_exit.bias_max > 0.0
 
     def to(self, device: torch.device | str) -> "CastBundle":
         dev = torch.device(device)
@@ -408,6 +460,7 @@ def _compute_salt(cv: ControlVector) -> int:
                 "ood": [c.ood_rank, c.ood_max_dist],
                 "ptt": c.post_tool_token,
                 "gates": [g.__dict__ for g in c.gates],
+                "te": c.think_exit.__dict__ if c.think_exit.enabled else None,
             },
             sort_keys=True,
         ).encode("utf-8")
@@ -845,6 +898,79 @@ def _load_cast(
         explicit_compat=cj.get("top2_compat") if "top2_compat" in cj else None,
     )
 
+    # Stage-2 Zero-KV `</think>` sampler exit config (1-to-1 with Radiance 1ea54785)
+    think_exit = CastThinkExitConfig()
+    if "think_exit" in cj:
+        te = cj["think_exit"]
+        if not isinstance(te, dict):
+            raise ValueError(f"control vector {lbl}: cast.think_exit must be a JSON object")
+        if "enabled" in te:
+            if not isinstance(te["enabled"], bool):
+                raise ValueError(f"control vector {lbl}: cast.think_exit.enabled must be boolean")
+            think_exit.enabled = te["enabled"]
+
+        def _read_te_int(k1: str, k2: str | None, lo: int, hi: int, default: int) -> int:
+            raw = te.get(k1)
+            if raw is None and k2 is not None:
+                raw = te.get(k2)
+            if raw is None:
+                return default
+            if isinstance(raw, bool) or not isinstance(raw, int):
+                raise ValueError(f"control vector {lbl}: cast.think_exit.{k1} must be an integer")
+            if not (lo <= raw <= hi):
+                raise ValueError(f"control vector {lbl}: cast.think_exit.{k1} out of range")
+            return int(raw)
+
+        def _read_te_flt(k1: str, k2: str | None, lo: float, hi: float, default: float) -> tuple[float, bool]:
+            raw = te.get(k1)
+            if raw is None and k2 is not None:
+                raw = te.get(k2)
+            if raw is None:
+                return default, False
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                raise ValueError(f"control vector {lbl}: cast.think_exit.{k1} must be a number")
+            val = float(raw)
+            if not math.isfinite(val) or not (lo <= val <= hi):
+                raise ValueError(f"control vector {lbl}: cast.think_exit.{k1} out of range")
+            return val, True
+
+        think_exit.think_close_token = _read_te_int(
+            "think_close_token", "think_close_token_id", -1, 10_000_000, think_exit.think_close_token
+        )
+        think_exit.min_think_tokens = _read_te_int(
+            "min_think_tokens", None, 0, 1_048_576, think_exit.min_think_tokens
+        )
+        think_exit.pid_gate_index = _read_te_int(
+            "pid_gate_index", None, -1, K_CAST_MAX_TOKEN_GATES - 1, think_exit.pid_gate_index
+        )
+        think_exit.pid_threshold, _ = _read_te_flt(
+            "pid_threshold", "pid_u_threshold", 0.0, 100.0, think_exit.pid_threshold
+        )
+        think_exit.pid_full, pid_full_set = _read_te_flt(
+            "pid_full", None, 0.0, 100.0, think_exit.pid_full
+        )
+        think_exit.max_think_tokens = _read_te_int(
+            "max_think_tokens", "soft_think_budget", 0, 1_048_576, think_exit.max_think_tokens
+        )
+        think_exit.reserve_output_tokens = _read_te_int(
+            "reserve_output_tokens", None, 0, 1_048_576, think_exit.reserve_output_tokens
+        )
+        think_exit.ramp_tokens = _read_te_int(
+            "ramp_tokens", None, 1, 1_048_576, think_exit.ramp_tokens
+        )
+        think_exit.bias_start, _ = _read_te_flt(
+            "bias_start", "base_boost", 0.0, 100.0, think_exit.bias_start
+        )
+        think_exit.bias_max, _ = _read_te_flt(
+            "bias_max", "max_boost", 0.0, 100.0, think_exit.bias_max
+        )
+        if not pid_full_set and 0 <= think_exit.pid_gate_index < len(gates):
+            # Default pid_full to gate's u_max when not explicitly specified
+            g_umax = gates[think_exit.pid_gate_index].u_max
+            if g_umax > think_exit.pid_threshold:
+                think_exit.pid_full = g_umax
+        think_exit.sanitize()
+
     bundle = CastBundle(
         router_layer=rl,
         n_routes=R,
@@ -880,6 +1006,7 @@ def _load_cast(
         post_tool_token=int(cj.get("post_tool_token", -1)),
         gates=gates,
         gate_w=gate_w_t,
+        think_exit=think_exit,
     )
 
     scales = torch.zeros(n_layers, dtype=torch.float32)

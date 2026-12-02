@@ -383,11 +383,14 @@ def cast_pid_commit_rows(
     card: int,
     row_scores: torch.Tensor,
     pid_state: torch.Tensor,
+    pid_last_u: torch.Tensor | None = None,
 ) -> int:
-    """Exact port of Radiance `cast_pid_commit_rows` (`core/cvec.cpp:1450-1475`).
+    """Exact port of Radiance `cast_pid_commit_rows` (`core/cvec.cpp`, commit `1ea54785`).
 
     Advances committed `(I, e_prev)` state for sequence slot `card` ONLY over
     the accepted rows in `row_scores` (`[n_committed_rows, stride]`).
+    If `pid_last_u` (`[max_slots, stride]` fp32) is provided, also records the
+    committed control output `u` for Stage-2 zero-KV `</think>` exit.
     """
     import numpy as np
 
@@ -398,6 +401,11 @@ def cast_pid_commit_rows(
     K = min(len(gates), stride, row_scores.shape[-1])
     sc_cpu = row_scores.detach().cpu().numpy()
     st_slice = pid_state[card].detach().cpu().clone().numpy()  # [stride, 2]
+    last_u_slice = (
+        pid_last_u[card].detach().cpu().clone().numpy()
+        if pid_last_u is not None and card < pid_last_u.shape[0]
+        else None
+    )
 
     updated = 0
     for j in range(sc_cpu.shape[0]):
@@ -412,12 +420,31 @@ def cast_pid_commit_rows(
                 I_next = np.float32(0.0)
             if I_next > np.float32(g.i_max):
                 I_next = np.float32(g.i_max)
+            if last_u_slice is not None and k < last_u_slice.shape[0]:
+                p_term = np.float32(
+                    np.float32(g.kp) * (e if e > np.float32(0.0) else np.float32(0.0))
+                )
+                i_term = np.float32(np.float32(g.ki) * I_next)
+                d_err = np.float32(e - np.float32(st_slice[k, 1]))
+                d_term = np.float32(
+                    np.float32(g.kd) * (d_err if d_err > np.float32(0.0) else np.float32(0.0))
+                )
+                u = np.float32(np.float32(p_term + i_term) + d_term)
+                if u < np.float32(0.0):
+                    u = np.float32(0.0)
+                if u > np.float32(g.u_max):
+                    u = np.float32(g.u_max)
+                last_u_slice[k] = u
             st_slice[k, 0] = I_next
             st_slice[k, 1] = e
             updated += 1
 
     if updated > 0:
         pid_state[card].copy_(torch.from_numpy(st_slice).to(device=pid_state.device, dtype=torch.float32))
+        if last_u_slice is not None and pid_last_u is not None:
+            pid_last_u[card].copy_(
+                torch.from_numpy(last_u_slice).to(device=pid_last_u.device, dtype=torch.float32)
+            )
     return updated
 
 

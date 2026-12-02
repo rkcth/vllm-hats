@@ -456,7 +456,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.model, self.vllm_config, self.device
                 )
             if self.control_vector_controller is not None:
-                self.control_vector_controller.attach_model(self.model)
+                max_cv_tok = max(8192, int(getattr(self, "max_num_tokens", 8192) or 8192))
+                self.control_vector_controller.attach_model(
+                    self.model, max_num_batched_tokens=max_cv_tok
+                )
 
             if self.use_aux_hidden_state_outputs:
                 assert self.speculative_config is not None
@@ -1814,6 +1817,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 grammar_output.grammar_bitmask,
             )
 
+        if self.control_vector_controller is not None and logits.shape[0] > 0:
+            # Opt-in Stage-2 Zero-KV `</think>` sampler exit (0% overhead when disabled;
+            # never overrides `-inf` grammar masks).
+            self.control_vector_controller.apply_v1_think_exit_logits(
+                logits, input_batch
+            )
+
         sampler_output: SamplerOutput | None
         if input_batch.num_reqs == 0:
             # This rank owns no requests this step. It contributes an
@@ -2218,7 +2228,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             else None
         )
         cv_ctx = (
-            self.control_vector_controller.step_context(cv_plan)
+            self.control_vector_controller.step_context(
+                cv_plan,
+                padded_num_tokens=input_batch.num_tokens_after_padding,
+            )
             if self.control_vector_controller is not None
             else nullcontext()
         )

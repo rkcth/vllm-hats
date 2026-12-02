@@ -36,6 +36,7 @@ from .loader import (
     K_CVEC_MAX_SLOTS,
     K_CVEC_MAX_STACK,
     CastBundle,
+    CastThinkExitConfig,
     ControlVector,
     CvecMode,
     CvecTune,
@@ -99,6 +100,7 @@ class RequestState:
     prompt_token_ids: list[int]
     output_token_ids: list[int] = field(default_factory=list)
     reasoning: ReasoningConfig = field(default_factory=ReasoningConfig)
+    req_max_tokens: int = 0
 
     # Cached reasoning phase state updated strictly on committed tokens:
     in_think: bool = False
@@ -327,6 +329,7 @@ class ControlVectorRegistry:
         self._cast_ood_dist: dict[str, torch.Tensor] = {}  # [max_seq_slots] fp32
         # 2. Commit-only Leaky-PID state (STRICTLY committed tokens only!)
         self._cast_pid_state: dict[str, torch.Tensor] = {}  # [max_seq_slots, K_max, 2] fp32
+        self._cast_pid_last_u: dict[str, torch.Tensor] = {}  # [max_seq_slots, K_max] fp32
         # 3. Generic Conditional Projection latched state (completely isolated from CAST!)
         # Keyed by cvec slot_id: active [max_seq_slots] int32, score [max_seq_slots] fp32
         self._cond_active: dict[int, torch.Tensor] = {}
@@ -347,6 +350,11 @@ class ControlVectorRegistry:
             )
             self._cast_pid_state[entry.name] = torch.zeros(
                 (self.max_seq_slots, K_CAST_MAX_TOKEN_GATES, 2),
+                dtype=torch.float32,
+                device=self.device,
+            )
+            self._cast_pid_last_u[entry.name] = torch.zeros(
+                (self.max_seq_slots, K_CAST_MAX_TOKEN_GATES),
                 dtype=torch.float32,
                 device=self.device,
             )
@@ -667,6 +675,7 @@ class ControlVectorRegistry:
             self._cast_seq_route.pop(name, None)
             self._cast_ood_dist.pop(name, None)
             self._cast_pid_state.pop(name, None)
+            self._cast_pid_last_u.pop(name, None)
             self._cond_active.pop(entry.slot_id, None)
             self._cond_score.pop(entry.slot_id, None)
             if self._default_cast_name == name:
@@ -713,6 +722,8 @@ class ControlVectorRegistry:
                 self._cast_seq_route[k] = self._cast_seq_route[k].to(dev)
                 self._cast_ood_dist[k] = self._cast_ood_dist[k].to(dev)
                 self._cast_pid_state[k] = self._cast_pid_state[k].to(dev)
+                if k in self._cast_pid_last_u:
+                    self._cast_pid_last_u[k] = self._cast_pid_last_u[k].to(dev)
             for sid in list(self._cond_active.keys()):
                 self._cond_active[sid] = self._cond_active[sid].to(dev)
                 self._cond_score[sid] = self._cond_score[sid].to(dev)
@@ -761,6 +772,23 @@ class ControlVectorRegistry:
                         "post_tool_token": c.post_tool_token,
                         "route_names": c.route_names,
                         "expert_names": c.expert_names,
+                        "think_exit": (
+                            {
+                                "enabled": c.think_exit.enabled,
+                                "think_close_token": c.think_exit.think_close_token,
+                                "min_think_tokens": c.think_exit.min_think_tokens,
+                                "pid_gate_index": c.think_exit.pid_gate_index,
+                                "pid_threshold": c.think_exit.pid_threshold,
+                                "pid_full": c.think_exit.pid_full,
+                                "max_think_tokens": c.think_exit.max_think_tokens,
+                                "reserve_output_tokens": c.think_exit.reserve_output_tokens,
+                                "ramp_tokens": c.think_exit.ramp_tokens,
+                                "bias_start": c.think_exit.bias_start,
+                                "bias_max": c.think_exit.bias_max,
+                            }
+                            if c.has_think_exit
+                            else {"enabled": False}
+                        ),
                     }
                 items.append(rec)
             return {
@@ -867,6 +895,7 @@ class ControlVectorRegistry:
         prompt_token_ids: list[int],
         *,
         reasoning: ReasoningConfig | None = None,
+        max_tokens: int = 0,
     ) -> RequestState:
         """Allocate an isolated sequence slot (`card`) and reset all per-slot state."""
         with self._lock:
@@ -884,6 +913,8 @@ class ControlVectorRegistry:
                 self._cast_seq_route[entry.name][card] = -1
                 self._cast_ood_dist[entry.name][card] = 0.0
                 self._cast_pid_state[entry.name][card].zero_()
+                if entry.name in self._cast_pid_last_u:
+                    self._cast_pid_last_u[entry.name][card].zero_()
             for sname in spec.stack_slots:
                 entry = self._slots[sname]
                 entry.in_use += 1
@@ -896,6 +927,7 @@ class ControlVectorRegistry:
                 spec=spec,
                 prompt_token_ids=list(prompt_token_ids),
                 reasoning=reasoning or self.default_reasoning,
+                req_max_tokens=max(0, int(max_tokens or 0)),
             )
             self._reqs[req_id] = st
             return st
@@ -928,6 +960,23 @@ class ControlVectorRegistry:
 
     def cast_pid_state(self, slot_name: str) -> torch.Tensor:
         return self._cast_pid_state[slot_name]
+
+    def cast_pid_last_u(self, slot_name: str) -> torch.Tensor:
+        return self._cast_pid_last_u[slot_name]
+
+    def get_active_think_exit(self) -> tuple[str, CastThinkExitConfig, CastBundle] | None:
+        """Return `(slot_name, think_exit_cfg, bundle)` if any loaded CAST slot enables think_exit."""
+        with self._lock:
+            # Prefer default CAST slot if it enables think_exit
+            if self._default_cast_name and self._default_cast_name in self._slots:
+                c = self._slots[self._default_cast_name].cv.cast
+                if c is not None and c.has_think_exit:
+                    return self._default_cast_name, c.think_exit, c
+            for name, e in self._slots.items():
+                c = e.cv.cast
+                if c is not None and c.has_think_exit:
+                    return name, c.think_exit, c
+            return None
 
     def cond_active(self, slot_id: int) -> torch.Tensor:
         return self._cond_active[slot_id]
@@ -1180,6 +1229,7 @@ class ControlVectorRegistry:
                             card=st.card,
                             row_scores=row_sc,
                             pid_state=self._cast_pid_state[cast_entry.name],
+                            pid_last_u=self._cast_pid_last_u.get(cast_entry.name),
                         )
                         st.last_pid_scores = row_sc.detach().clone()
                         if plan.pid_preview_u is not None:
