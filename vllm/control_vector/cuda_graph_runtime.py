@@ -624,7 +624,12 @@ def _static_hc_project_layer(
     dev = h_view.device
     modified = torch.zeros((T,), dtype=torch.bool, device=dev)
 
-    if not buf.proj_enabled:
+    if (
+        not buf.proj_enabled
+        or buf.proj_dir_bank is None
+        or layer_idx < 0
+        or layer_idx >= buf.proj_dir_bank.shape[0]
+    ):
         return h_view, modified
 
     assert buf.proj_dir_bank is not None and buf.proj_scale_bank is not None
@@ -911,7 +916,14 @@ def _static_hc_cast_add_layer(
     dev = h_view.device
     modified = torch.zeros((T,), dtype=torch.bool, device=dev)
 
-    if not buf.cast_enabled or layer_idx < buf.cast_first or layer_idx > buf.cast_last:
+    if (
+        not buf.cast_enabled
+        or buf.cast_dir_bank is None
+        or layer_idx < buf.cast_first
+        or layer_idx > buf.cast_last
+        or layer_idx < 0
+        or layer_idx >= buf.cast_dir_bank.shape[0]
+    ):
         return h_view, modified
 
     assert buf.cast_dir_bank is not None and buf.cast_route_map_shifted is not None
