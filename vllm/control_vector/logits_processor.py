@@ -39,7 +39,7 @@ from .state import ControlVectorRegistry, ReasoningConfig
 # ---------------------------------------------------------------------------
 
 
-def cast_think_exit_boost(
+def _cast_think_exit_boost_with_progress(
     cfg: CastThinkExitConfig,
     in_think: bool,
     t_think: int,
@@ -47,12 +47,8 @@ def cast_think_exit_boost(
     pid_u_max: float = 1.0,
     t_generated: int = -1,
     req_max_tokens: int = 0,
-) -> float:
-    """Bit-identical fp32 port of Radiance `cast_think_exit_boost` (`core/cvec.h`, `1ea54785`).
-
-    Returns `0.0` whenever disabled, outside `<think>`, below `min_think_tokens`,
-    or untriggered.
-    """
+) -> tuple[float, float]:
+    """Compute `(boost, progress)` matching Radiance `cast_think_exit_boost(..., &progress)`."""
     bias_max = np.float32(cfg.bias_max)
     if (
         (not cfg.enabled)
@@ -60,7 +56,7 @@ def cast_think_exit_boost(
         or (int(t_think) < int(cfg.min_think_tokens))
         or (bias_max <= np.float32(0.0))
     ):
-        return 0.0
+        return 0.0, 0.0
 
     triggered = False
     progress = np.float32(0.0)
@@ -112,11 +108,37 @@ def cast_think_exit_boost(
                 progress = p_res
 
     if not triggered:
-        return 0.0
+        return 0.0, 0.0
 
     bias_start = np.float32(cfg.bias_start)
     out = np.float32(bias_start + np.float32(progress * np.float32(bias_max - bias_start)))
-    return float(out)
+    return float(out), float(progress)
+
+
+def cast_think_exit_boost(
+    cfg: CastThinkExitConfig,
+    in_think: bool,
+    t_think: int,
+    pid_u: float,
+    pid_u_max: float = 1.0,
+    t_generated: int = -1,
+    req_max_tokens: int = 0,
+) -> float:
+    """Bit-identical fp32 port of Radiance `cast_think_exit_boost` (`core/cvec.h`, `1ea54785`).
+
+    Returns `0.0` whenever disabled, outside `<think>`, below `min_think_tokens`,
+    or untriggered.
+    """
+    boost, _ = _cast_think_exit_boost_with_progress(
+        cfg,
+        in_think=in_think,
+        t_think=t_think,
+        pid_u=pid_u,
+        pid_u_max=pid_u_max,
+        t_generated=t_generated,
+        req_max_tokens=req_max_tokens,
+    )
+    return boost
 
 
 def cast_think_exit_apply_logit(
@@ -183,18 +205,20 @@ def cast_think_exit_step(
     req_max_tokens: int = 0,
     vocab_off: int = 0,
 ) -> tuple[bool, bool, int]:
-    """Single- and multi-token BPE Stage-2 `</think>` step (`core/cvec.h:622-699`, `dd18eef6`).
+    """Single- and multi-token BPE Stage-2 `</think>` step (`core/cvec.h:622-705`).
 
     Returns `(modified, full_force, target_pos)`:
-    - Single-token (`len(close_seq) == 1`): applies exact `cast_think_exit_boost` +
-      grammar-safe additive logit boost (100% parity with `1ea54785`).
+    - Single-token (`len(close_seq) == 1`):
+      - Soft ramp (`progress < 1.0`): applies grammar-safe additive logit boost.
+      - Full progress (`progress >= 1.0 - 1e-6`): deterministically forces `close_seq[0]`
+        via `cast_think_exit_force_token` (respecting `-inf` grammar constraints).
     - Multi-token (`len(close_seq) > 1`):
       - If `force_pos > 0`: deterministically forces `close_seq[force_pos]` to complete
         the in-flight `</think>` sequence cleanly.
-      - If `force_pos == 0` and full-force reached (`boost >= bias_max - 1e-5`):
+      - If `force_pos == 0` and full-force reached (`progress >= 1.0 - 1e-6`):
         deterministically forces `close_seq[step_pos]` (`step_pos = close_matched` if
         in range else `0`) and signals `full_force=True` so commit latches `force_pos`.
-      - If `force_pos == 0` and soft ramp (`0 < boost < bias_max`):
+      - If `force_pos == 0` and soft ramp (`progress < 1.0 - 1e-6`):
         ONLY nudges `close_seq[0]` when `close_matched == 0` — NEVER forces, NEVER
         latches `force_pos`, and NEVER hijacks an already-started `</` HTML tag prefix
         like `</div>` or `</code>`!
@@ -206,9 +230,9 @@ def cast_think_exit_step(
     if clen == 0 or not in_think:
         return False, False, -1
 
-    # Single-token fast path (exact 1ea54785 behavior)
+    # Single-token path: soft ramp below full progress, deterministic force-close at full progress
     if clen == 1:
-        boost = cast_think_exit_boost(
+        boost, progress = _cast_think_exit_boost_with_progress(
             cfg,
             in_think=in_think,
             t_think=t_think,
@@ -217,8 +241,11 @@ def cast_think_exit_step(
             t_generated=t_generated,
             req_max_tokens=req_max_tokens,
         )
-        if boost <= 0.0:
+        if not (boost > 0.0):
             return False, False, -1
+        if progress >= 1.0 - 1e-6:
+            ok = cast_think_exit_force_token(row_logits, close_seq[0], vocab_off=vocab_off)
+            return ok, ok, 0 if ok else -1
         ok = cast_think_exit_apply_logit(row_logits, close_seq[0], boost, vocab_off=vocab_off)
         return ok, False, 0 if ok else -1
 
@@ -230,8 +257,8 @@ def cast_think_exit_step(
         ok = cast_think_exit_force_token(row_logits, close_seq[force_pos], vocab_off=vocab_off)
         return ok, ok, force_pos if ok else -1
 
-    # 2. Compute Stage-2 ramp boost
-    boost = cast_think_exit_boost(
+    # 2. Compute Stage-2 ramp boost & progress
+    boost, progress = _cast_think_exit_boost_with_progress(
         cfg,
         in_think=in_think,
         t_think=t_think,
@@ -240,11 +267,10 @@ def cast_think_exit_step(
         t_generated=t_generated,
         req_max_tokens=req_max_tokens,
     )
-    if boost <= 0.0:
+    if not (boost > 0.0):
         return False, False, -1
 
-    bias_max_f = float(np.float32(cfg.bias_max))
-    is_full_force = (bias_max_f <= 0.0) or (boost >= bias_max_f - 1e-5)
+    is_full_force = progress >= 1.0 - 1e-6
     if is_full_force:
         step_pos = close_matched if (0 <= close_matched < clen) else 0
         ok = cast_think_exit_force_token(row_logits, close_seq[step_pos], vocab_off=vocab_off)
