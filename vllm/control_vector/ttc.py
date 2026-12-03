@@ -2,22 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Native in-process KV-shared parallel Test-Time Compute (TTC) for vLLM.
 
-1-to-1 port of Radiance PR #772 (`435f3d64`, `core/server/ttc.{h,cpp}` & `server.cpp`):
+1-to-1 port of Radiance (`core/server/ttc.{h,cpp}`, `dd18eef6`):
 - Strictly opt-in (`mode="off"`, `max_n=1` by default — stock requests are bit-exact unchanged!).
 - Zero external proxy, zero `exec()`, 100% pure inference via in-process ASGI dispatch sharing
   vLLM's automatic prefix KV cache across parallel branches (`seed + 0..N-1`).
 - Per-request JSON `"ttc": {"n", "mode", "elastic", "early_cancel"}` + CORS-allowed HTTP headers
   `X-TTC-N`, `X-TTC-Mode`, `X-TTC-Elastic`, `X-TTC-Early-Cancel` (JSON > headers > server defaults).
-- Automatic bypass to `N=1` when `tools`/`functions` are present (`bypass:tools`), non-chat
-  endpoints (`bypass:non_chat`), caller `n > 1` (`bypass:multi_n`), or internal judge calls
-  (`bypass:internal`).
-- Live in-flight active-branch tracker for Elastic `N` clamping (bounded by `max_ttc_seqs` and
-  optional live KV headroom, stepping smoothly `<=25% -> N`, `25..55% -> <=2`, `>55% -> 1`).
-- Nested-brace-safe `\boxed{...}` / `\fbox{...}` / `FINAL ANSWER:` math extraction & normalization,
-  instant async cancellation of remaining sibling tasks/requests upon strict majority
-  (`>= N // 2 + 1`), 1-shot non-recursive Verification Judge (math ties) / Listwise Critic
-  (general/code) with clean fallback, accurate summed `usage`, telemetry headers, and full
-  `stream: false` + `stream: true` SSE support with keepalives.
+- Pure Room + KV Safety Elastic `N` admission (`room = max_ttc_seqs - active_seqs`, KV free-page
+  caution/safety floors counting evictable prefix cache as available headroom — no premature
+  occupancy throttling!).
+- Per-route TTC modes (`math`, `general`, `patch` [disagreement-gated Pick + Targeted Patch],
+  `refine` [1-shot whole-draft synthesis]), `cast.ttc_route_n` / `cast.ttc_route_mode` overrides,
+  Math +1 shared-KV tie-breaker (`1-1` at N=2 -> spawns 3rd branch), bracket-balanced minimal
+  patch acceptance with unpatched-winner fail-safe fallback, summed `usage`, telemetry headers,
+  and full `stream: false` + `stream: true` SSE support with keepalives.
 """
 
 from __future__ import annotations
@@ -27,10 +25,11 @@ import copy
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -65,6 +64,8 @@ class TtcMode(str, Enum):
     AUTO = "auto"
     MATH = "math"
     GENERAL = "general"
+    PATCH = "patch"
+    REFINE = "refine"
 
 
 @dataclass
@@ -80,6 +81,9 @@ class TtcConfig:
     kv_safety_floor: float = 0.15
     kv_caution_floor: float = 0.30
     keepalive_interval_s: float = 1.0
+    patch_max_hunks: int = 3
+    patch_max_delta_ratio: float = 0.25
+    max_model_len: int = 32768
 
     @classmethod
     def from_env(cls) -> "TtcConfig":
@@ -160,10 +164,12 @@ class TtcResolved:
     """Resolved execution plan for a single chat request."""
 
     effective_n: int = 1
-    mode: TtcMode = TtcMode.OFF  # MATH or GENERAL when active
+    mode: TtcMode = TtcMode.OFF  # MATH, GENERAL, PATCH, or REFINE when active
     elastic: bool = True
     early_cancel: bool = True
     bypass_reason: str = ""
+    route_id: int = -1
+    route_name: str = ""
 
     @property
     def active(self) -> bool:
@@ -192,6 +198,31 @@ class TtcConsensusResult:
 
 
 @dataclass
+class TtcAgreementResult:
+    all_agree: bool = False
+    winner_index: int = -1
+    valid_count: int = 0
+    distinct_count: int = 0
+
+
+@dataclass
+class TtcPatchOptions:
+    max_hunks: int = 3
+    max_delta_ratio: float = 0.25
+    check_code_balance: bool = False
+
+
+@dataclass
+class TtcPatchResult:
+    accepted: bool = False
+    no_change: bool = False
+    patched_text: str = ""
+    hunks_applied: int = 0
+    delta_ratio: float = 0.0
+    reject_reason: str = ""
+
+
+@dataclass
 class TtcJudgeCandidate:
     branch_index: int = 0
     answer_label: str = ""
@@ -217,6 +248,10 @@ def ttc_parse_mode(s: str) -> TtcMode | None:
         return TtcMode.MATH
     if lo in ("general", "code"):
         return TtcMode.GENERAL
+    if lo in ("patch", "pick_patch", "pick-patch"):
+        return TtcMode.PATCH
+    if lo in ("refine", "synthesize", "synth"):
+        return TtcMode.REFINE
     return None
 
 
@@ -279,10 +314,10 @@ def ttc_parse_json(body: dict[str, Any], out: TtcRequestOptions | None = None) -
     if "mode" in val and val["mode"] is not None:
         mv = val["mode"]
         if not isinstance(mv, str):
-            raise ValueError("ttc.mode must be off, auto, math or general")
+            raise ValueError("ttc.mode must be off, auto, math, general, patch or refine")
         parsed = ttc_parse_mode(mv)
         if parsed is None:
-            raise ValueError("ttc.mode must be off, auto, math or general")
+            raise ValueError("ttc.mode must be off, auto, math, general, patch or refine")
         opts.mode = parsed
     if "elastic" in val and val["elastic"] is not None:
         ev = val["elastic"]
@@ -323,7 +358,7 @@ def ttc_apply_headers(
     if opts.mode is None and TTC_HEADER_MODE in lower_hdrs:
         m = ttc_parse_mode(lower_hdrs[TTC_HEADER_MODE])
         if m is None:
-            raise ValueError("X-TTC-Mode must be off, auto, math or general")
+            raise ValueError("X-TTC-Mode must be off, auto, math, general, patch or refine")
         opts.mode = m
 
     if opts.elastic is None and TTC_HEADER_ELASTIC in lower_hdrs:
@@ -342,7 +377,12 @@ def ttc_apply_headers(
 
 
 def ttc_compute_elastic_n(ein: TtcElasticInput) -> int:
-    """Exact 1-to-1 port of Radiance `ttc_compute_elastic_n` (`core/server/ttc.cpp:202-233`)."""
+    """Pure Room + KV Safety Elastic TTC admission (1-to-1 Radiance `dd18eef6`, `core/server/ttc.cpp`).
+
+    No premature 25%/55% occupancy clamp: grants up to `min(requested_n, room)` whenever
+    KV free-page headroom is above the caution floor, stepping down only under real slot
+    exhaustion or real KV memory pressure (counting evictable prefix cache as available).
+    """
     req_n = max(1, min(16, int(ein.requested_n)))
     if req_n <= 1:
         return 1
@@ -356,7 +396,7 @@ def ttc_compute_elastic_n(ein: TtcElasticInput) -> int:
     if not ein.elastic:
         return req_n
 
-    # 1. KV free-page safety floor: evictable prefix cache counts as available headroom.
+    # KV free-page safety floor: evictable prefix cache counts as available headroom.
     if ein.kv_tokens_total > 0:
         held_live = max(0, int(ein.kv_tokens_used) - int(ein.kv_tokens_cached))
         avail = max(0, int(ein.kv_tokens_total) - held_live)
@@ -366,17 +406,71 @@ def ttc_compute_elastic_n(ein: TtcElasticInput) -> int:
         if free_ratio < ein.kv_caution_floor:
             req_n = min(req_n, 2)
 
-    # 2. Concurrency elasticity over max_ttc_seqs:
-    #    - occupancy <= 0.25: full requested N
-    #    - 0.25 < occupancy <= 0.55: step smoothly to <= 2
-    #    - occupancy > 0.55: drop gracefully to N=1
-    if ein.max_ttc_seqs > 0:
-        occ = float(active) / float(ein.max_ttc_seqs)
-        if occ > 0.55:
-            return 1
-        if occ > 0.25:
-            req_n = min(req_n, 2)
     return max(1, req_n)
+
+
+def ttc_has_route_expansion(route_n: Sequence[int] | None) -> bool:
+    """Return True if any per-route TTC target N in `route_n` is > 1."""
+    if not route_n:
+        return False
+    return any(int(x) > 1 for x in route_n)
+
+
+def ttc_route_target_n(
+    route_n: Sequence[int] | None,
+    route_id: int,
+    default_n: int,
+) -> int:
+    """Resolve per-route target N from `cast.ttc_route_n` (falling back to `default_n`)."""
+    if route_n and 0 <= route_id < len(route_n):
+        v = int(route_n[route_id])
+        if v > 0:
+            return max(1, min(16, v))
+    return max(1, min(16, int(default_n)))
+
+
+def ttc_route_label(route_id: int, route_names: Sequence[str] | None) -> str:
+    """Return canonical route name for `route_id`, or `""` if unknown/abstained."""
+    if route_names and 0 <= route_id < len(route_names):
+        return str(route_names[route_id])
+    return ""
+
+
+def ttc_resolve_route_mode(
+    requested_mode: TtcMode,
+    route_mode_overrides: Sequence[str | TtcMode] | None,
+    route_id: int,
+    route_name: str,
+    user_prompt: str,
+) -> TtcMode:
+    """Per-route TTC mode resolution (1-to-1 Radiance `core/server/ttc.cpp`, `dd18eef6`).
+
+    Priority:
+    1. Explicit non-AUTO `requested_mode` wins.
+    2. Route override from `.hats`/`.json` `cast.ttc_route_mode[route_id]` if non-AUTO.
+    3. `math_general`/`math` route or math prompt classifier -> `TtcMode.MATH`.
+    4. `code_review`/`critical_review` -> `TtcMode.REFINE` (1-shot whole-draft synthesis).
+    5. `code_tech`/`professional_writing`/`source_grounded`/`deep_reasoning` -> `TtcMode.PATCH`
+       (disagreement-gated Pick + Targeted Patch).
+    6. All other routes (voice-sensitive / format-strict) -> `TtcMode.GENERAL`.
+    """
+    if requested_mode != TtcMode.AUTO:
+        return requested_mode
+
+    if route_mode_overrides and 0 <= route_id < len(route_mode_overrides):
+        raw_ov = route_mode_overrides[route_id]
+        ov = raw_ov if isinstance(raw_ov, TtcMode) else ttc_parse_mode(str(raw_ov))
+        if ov is not None and ov != TtcMode.AUTO:
+            return ov
+
+    rn = route_name.strip().lower()
+    if rn in ("math_general", "math") or ttc_classify_prompt_is_math(user_prompt):
+        return TtcMode.MATH
+    if rn in ("code_review", "critical_review"):
+        return TtcMode.REFINE
+    if rn in ("code_tech", "professional_writing", "source_grounded", "deep_reasoning"):
+        return TtcMode.PATCH
+    return TtcMode.GENERAL
 
 
 _MATH_LATEX_TOKENS = (
@@ -458,9 +552,13 @@ def ttc_resolve(
     kv_tokens_cached: int = 0,
     kv_tokens_total: int = 0,
     max_ttc_seqs_override: int | None = None,
+    route_id: int = -1,
+    route_name: str = "",
+    route_n_overrides: Sequence[int] | None = None,
+    route_mode_overrides: Sequence[str | TtcMode] | None = None,
 ) -> TtcResolved:
-    """Exact 1-to-1 port of Radiance `ttc_resolve` (`core/server/ttc.cpp:269-327`)."""
-    out = TtcResolved()
+    """Exact 1-to-1 port of Radiance `ttc_resolve` (`core/server/ttc.cpp`, `dd18eef6`)."""
+    out = TtcResolved(route_id=route_id, route_name=route_name)
     if req_opt.internal:
         out.bypass_reason = "internal"
         return out
@@ -486,10 +584,19 @@ def ttc_resolve(
         ek = reasoning_effort.strip().lower()
         if ek in server_cfg.effort_n:
             want_n = server_cfg.effort_n[ek]
+    if route_n_overrides and route_id >= 0 and req_opt.n is None:
+        want_n = ttc_route_target_n(route_n_overrides, route_id, want_n)
     if req_opt.n is not None:
         want_n = req_opt.n
     if want_n <= 1:
         out.bypass_reason = "n<=1"
+        return out
+
+    resolved_mode = ttc_resolve_route_mode(
+        mode, route_mode_overrides, route_id, route_name, user_prompt
+    )
+    if resolved_mode == TtcMode.OFF:
+        out.bypass_reason = "route_off"
         return out
 
     out.elastic = req_opt.elastic if req_opt.elastic is not None else server_cfg.elastic
@@ -519,10 +626,7 @@ def ttc_resolve(
         return out
 
     out.effective_n = eff_n
-    if mode == TtcMode.AUTO:
-        out.mode = TtcMode.MATH if ttc_classify_prompt_is_math(user_prompt) else TtcMode.GENERAL
-    else:
-        out.mode = mode
+    out.mode = resolved_mode
     return out
 
 
@@ -836,6 +940,478 @@ def ttc_parse_judge_winner(judge_text: str, n_candidates: int) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Feature #2: Disagreement Gate, Code/JSON Validity, Targeted Patch, Refine,
+# and Math Shared-KV Tie-Breaker (1-to-1 Radiance `core/server/ttc.cpp`)
+# ---------------------------------------------------------------------------
+
+
+def ttc_has_closed_think(text: str) -> bool:
+    """Return False if `text` contains an unclosed `<think>` block."""
+    pos = 0
+    while True:
+        o = text.find("<think>", pos)
+        if o == -1:
+            return True
+        c = text.find("</think>", o + 7)
+        if c == -1:
+            return False
+        pos = c + 8
+
+
+def _check_balanced_brackets(code: str) -> bool:
+    """Verify balanced `()`, `[]`, `{}` outside string literals and comments."""
+    stack: list[str] = []
+    match_open = {")": "(", "]": "[", "}": "{"}
+    n = len(code)
+    i = 0
+    while i < n:
+        ch = code[i]
+        # Triple-quoted strings (Python)
+        if code[i : i + 3] in ('"""', "'''"):
+            q3 = code[i : i + 3]
+            i += 3
+            end = code.find(q3, i)
+            if end == -1:
+                return False
+            i = end + 3
+            continue
+        # Single / double / backtick strings
+        if ch in ('"', "'", "`"):
+            quote = ch
+            i += 1
+            closed = False
+            while i < n:
+                if code[i] == "\\" and quote != "`":
+                    i += 2
+                    continue
+                if code[i] == quote:
+                    closed = True
+                    i += 1
+                    break
+                if code[i] == "\n" and quote != "`":
+                    # Apostrophe in comment/prose or unclosed single-line string
+                    break
+                i += 1
+            if not closed and quote == '"':
+                return False
+            continue
+        # Line comments (`//` or `#`)
+        if ch == "#" or (ch == "/" and i + 1 < n and code[i + 1] == "/"):
+            nl = code.find("\n", i)
+            i = n if nl == -1 else nl + 1
+            continue
+        # Block comments (`/* ... */`)
+        if ch == "/" and i + 1 < n and code[i + 1] == "*":
+            end = code.find("*/", i + 2)
+            if end == -1:
+                return False
+            i = end + 2
+            continue
+        if ch in ("(", "[", "{"):
+            stack.append(ch)
+        elif ch in match_open:
+            if not stack or stack[-1] != match_open[ch]:
+                return False
+            stack.pop()
+        i += 1
+    return len(stack) == 0
+
+
+def ttc_check_code_structure(text: str) -> bool:
+    """Verify closed triple-backtick fences and balanced brackets across code blocks."""
+    clean = ttc_strip_think(text)
+    fences: list[int] = []
+    pos = 0
+    while True:
+        idx = clean.find("```", pos)
+        if idx == -1:
+            break
+        fences.append(idx)
+        pos = idx + 3
+    if len(fences) % 2 != 0:
+        return False
+    if fences:
+        for k in range(0, len(fences), 2):
+            start = fences[k] + 3
+            nl = clean.find("\n", start)
+            code_start = (nl + 1) if (nl != -1 and nl < fences[k + 1]) else start
+            block = clean[code_start : fences[k + 1]]
+            if not _check_balanced_brackets(block):
+                return False
+        return True
+    return _check_balanced_brackets(clean)
+
+
+def ttc_check_json_complete(text: str) -> bool:
+    """Verify `text` contains a complete, parseable JSON object/array (fenced or bare)."""
+    clean = ttc_strip_think(text).strip()
+    if not clean:
+        return False
+    # Check fenced ```json ... ``` first if present
+    m = re.search(r"```(?:json)?\s*\n(.*?)```", clean, flags=re.IGNORECASE | re.DOTALL)
+    candidate = m.group(1).strip() if m else clean
+    try:
+        json.loads(candidate)
+        return True
+    except Exception:
+        pass
+    # Fallback: outermost `{...}` or `[...]`
+    for open_c, close_c in (("{", "}"), ("[", "]")):
+        s = clean.find(open_c)
+        e = clean.rfind(close_c)
+        if s != -1 and e > s:
+            try:
+                json.loads(clean[s : e + 1])
+                return True
+            except Exception:
+                pass
+    return False
+
+
+def ttc_normalize_for_agreement(text: str, route_name: str = "") -> str:
+    """Normalize a draft response for fast agreement gating (`core/server/ttc.cpp`)."""
+    clean = ttc_strip_think(text).replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not clean:
+        return ""
+    rn = route_name.strip().lower()
+    if rn in ("code_tech", "code_review", "structured_extraction"):
+        # Preserve exact case & syntax tokens for code / structured output
+        return "\n".join(" ".join(line.split()) for line in clean.splitlines() if line.strip())
+    norm = " ".join(clean.lower().split())
+    while norm and norm[-1] in (".", "!", "?"):
+        norm = norm[:-1].rstrip()
+    return norm
+
+
+def ttc_check_draft_agreement(
+    branches: Sequence[TtcBranchSnapshot],
+    route_name: str = "",
+) -> TtcAgreementResult:
+    """Disagreement gate: detect whether all valid drafts agree (0 judge/patch/refine calls!)."""
+    res = TtcAgreementResult()
+    rn = route_name.strip().lower()
+
+    strict_valid: list[int] = []
+    fallback_valid: list[int] = []
+    for i, b in enumerate(branches):
+        if not b.closed or b.cancelled or b.error:
+            continue
+        stripped = ttc_strip_think(b.content).strip()
+        if not stripped:
+            continue
+        fallback_valid.append(i)
+        if not b.finished_stop or not ttc_has_closed_think(b.content):
+            continue
+        if rn == "code_tech" and not ttc_check_code_structure(b.content):
+            continue
+        if rn == "structured_extraction" and not ttc_check_json_complete(b.content):
+            continue
+        strict_valid.append(i)
+
+    chosen = strict_valid if strict_valid else fallback_valid
+    res.valid_count = len(chosen)
+    if not chosen:
+        return res
+
+    buckets: dict[str, list[int]] = {}
+    for idx in chosen:
+        key = ttc_normalize_for_agreement(branches[idx].content, route_name=rn)
+        if not key:
+            key = f"__raw_{idx}"
+        buckets.setdefault(key, []).append(idx)
+
+    res.distinct_count = len(buckets)
+
+    def _best_in_group(idxs: list[int]) -> int:
+        best = idxs[0]
+        for j in idxs[1:]:
+            a = branches[best]
+            b = branches[j]
+            if b.finished_stop and not a.finished_stop:
+                best = j
+            elif b.finished_stop == a.finished_stop and len(b.content) < len(a.content):
+                best = j
+        return best
+
+    if len(chosen) == 1 or len(buckets) == 1:
+        res.all_agree = True
+        only_group = next(iter(buckets.values()))
+        res.winner_index = _best_in_group(only_group)
+        return res
+
+    res.all_agree = False
+    res.winner_index = _best_in_group(chosen)
+    return res
+
+
+_META_LEAK_MARKERS = (
+    "<<<search",
+    ">>>replace",
+    "candidate 1",
+    "candidate 2",
+    "candidate 3",
+    "draft 1",
+    "draft 2",
+    "draft 3",
+    "based on the drafts",
+    "combining the drafts",
+    "comparing the candidates",
+    "winner:",
+)
+
+
+def ttc_has_meta_leak(text: str) -> bool:
+    """Detect internal TTC prompt/protocol meta-leakage in synthesized or patched output."""
+    low = ttc_strip_think(text).lower()
+    return any(mk in low for mk in _META_LEAK_MARKERS)
+
+
+def ttc_should_spawn_math_tiebreak(
+    branches: Sequence[TtcBranchSnapshot],
+    current_n: int,
+) -> bool:
+    """Return True iff spawning 1 extra shared-KV math branch can break a top tie into strict majority.
+
+    Exact port of Radiance `ttc_should_spawn_math_tiebreak`:
+    - `2 <= current_n < 16`
+    - At least 2 distinct normalized answers
+    - At least 2 answers tied at `top_cnt`
+    - `(top_cnt + 1) >= ((current_n + 1) // 2) + 1` (e.g., 1-1 at N=2 -> spawns 3rd for 2/3;
+      2-2 at N=4 -> spawns 5th for 3/5; skips 1-1-1 at N=3 because 2/4 is not strict majority!).
+    """
+    if current_n < 2 or current_n >= 16:
+        return False
+    counts: dict[str, int] = {}
+    for b in branches:
+        if not b.closed or b.cancelled or b.error:
+            continue
+        ans = (
+            b.extracted
+            if b.extracted
+            else ttc_normalize_math_answer(ttc_extract_math_answer(b.content))
+        )
+        if not ans:
+            continue
+        counts[ans] = counts.get(ans, 0) + 1
+    if len(counts) < 2:
+        return False
+    top_cnt = max(counts.values())
+    n_at_top = sum(1 for c in counts.values() if c == top_cnt)
+    if n_at_top < 2:
+        return False
+    next_needed = ((current_n + 1) // 2) + 1
+    return (top_cnt + 1) >= next_needed
+
+
+def ttc_build_critic_grammar(n_candidates: int) -> str:
+    """Build a minimal GBNF grammar constraining judge output to `WINNER: 1..N`."""
+    n = max(1, min(16, int(n_candidates)))
+    alts = " | ".join(f'"{i}"' for i in range(1, n + 1))
+    return f'root ::= "WINNER: " ({alts}) "\\n"?\n'
+
+
+def _estimate_tokens_conservative(s: str) -> int:
+    return (len(s) + 2) // 3
+
+
+def ttc_build_patch_prompt(
+    user_prompt: str,
+    route_name: str,
+    winner_text: str,
+    competitor_texts: Sequence[str],
+    max_ctx_tokens: int = 32768,
+) -> str:
+    """Build context-aware Targeted Patch prompt (never mid-truncates drafts; returns `""` if too large)."""
+    win_clean = ttc_strip_think(winner_text).strip()
+    if not win_clean or not competitor_texts:
+        return ""
+    comps_clean = [ttc_strip_think(c).strip() for c in competitor_texts if ttc_strip_think(c).strip()]
+    if not comps_clean:
+        return ""
+
+    win_tok = _estimate_tokens_conservative(win_clean)
+    out_reserve = max(256, int(0.6 * win_tok) + 128)
+    prompt_budget = max_ctx_tokens - out_reserve
+    if prompt_budget <= 256:
+        return ""
+
+    def _render(chosen_comps: Sequence[str]) -> str:
+        header = (
+            "You are a surgical editor. Review the Selected Draft against the User Request "
+            "and Reference Draft(s) below. ONLY emit minimal targeted patches if the Selected "
+            "Draft has a concrete bug, factual error, edge-case omission, or broken detail that "
+            "a Reference Draft clearly fixes. If the Selected Draft is already sound, output "
+            "strictly:\nNO_CHANGE\n\n"
+            "Otherwise, output 1 to 3 exact search/replace hunks strictly in this format:\n"
+            "<<<SEARCH\n<exact unique substring from Selected Draft>\n===\n"
+            "<replacement substring>\n>>>REPLACE\n\n"
+            "Do NOT mention candidates, drafts, or commentary outside the hunks.\n\n"
+            f"### Route\n{route_name or 'general'}\n\n"
+            f"### User Request\n{user_prompt}\n\n"
+            f"### Selected Draft\n{win_clean}\n\n"
+        )
+        parts = [header]
+        for idx, c in enumerate(chosen_comps, start=1):
+            parts.append(f"### Reference Draft {idx}\n{c}\n\n")
+        return "".join(parts)
+
+    # Try all competitors first, then fall back to the first competitor (never mid-truncates!)
+    for subset in (comps_clean, comps_clean[:1]):
+        cand = _render(subset)
+        if _estimate_tokens_conservative(cand) <= prompt_budget:
+            return cand
+    return ""
+
+
+def _minimal_changed_span(a: str, b: str) -> int:
+    """Return minimal mutated character count after stripping shared prefix & suffix."""
+    p = 0
+    lim = min(len(a), len(b))
+    while p < lim and a[p] == b[p]:
+        p += 1
+    s = 0
+    rem_a = len(a) - p
+    rem_b = len(b) - p
+    lim_s = min(rem_a, rem_b)
+    while s < lim_s and a[len(a) - 1 - s] == b[len(b) - 1 - s]:
+        s += 1
+    return max(rem_a - s, rem_b - s)
+
+
+def ttc_apply_patch_hunks(
+    winner_text: str,
+    patch_output: str,
+    opt: TtcPatchOptions | None = None,
+) -> TtcPatchResult:
+    """Strictly parse and apply `<<<SEARCH / === / >>>REPLACE` hunks with fail-safe validation.
+
+    Exact 1-to-1 semantics of Radiance `ttc_apply_patch_hunks` (`core/server/ttc.cpp`):
+    - Accepts `NO_CHANGE` cleanly (`accepted=True, no_change=True`).
+    - Enforces `1..max_hunks` well-formed hunks, exact unique anchor matches, delta budget
+      (`total_mutated / max(len(win_norm), 64) <= max_delta_ratio`), non-empty result,
+      zero meta-leak, and balanced code structure when `check_code_balance=True`.
+    - Any violation rejects cleanly so the caller falls back to the unpatched winner.
+    """
+    cfg = opt if opt is not None else TtcPatchOptions()
+    win_norm = winner_text.replace("\r\n", "\n").replace("\r", "\n")
+    raw = ttc_strip_think(patch_output).replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not raw:
+        return TtcPatchResult(accepted=False, reject_reason="empty_patch")
+
+    # Strip optional outer markdown code fence around NO_CHANGE
+    no_change_probe = raw.strip("`").strip()
+    if no_change_probe.upper() == "NO_CHANGE":
+        return TtcPatchResult(accepted=True, no_change=True, patched_text=winner_text)
+
+    # Parse strict <<<SEARCH ... === ... >>>REPLACE hunks
+    hunks: list[tuple[str, str]] = []
+    pos = 0
+    while True:
+        s_idx = raw.find("<<<SEARCH\n", pos)
+        if s_idx == -1:
+            break
+        body_start = s_idx + len("<<<SEARCH\n")
+        sep_idx = raw.find("\n===\n", body_start)
+        if sep_idx == -1:
+            return TtcPatchResult(accepted=False, reject_reason="malformed_hunk_sep")
+        rep_start = sep_idx + len("\n===\n")
+        end_idx = raw.find("\n>>>REPLACE", rep_start)
+        if end_idx == -1:
+            # Also accept >>>REPLACE immediately on empty replacement line
+            if raw[rep_start:].startswith(">>>REPLACE"):
+                end_idx = rep_start
+                next_pos = rep_start + len(">>>REPLACE")
+            else:
+                return TtcPatchResult(accepted=False, reject_reason="malformed_hunk_end")
+        else:
+            next_pos = end_idx + len("\n>>>REPLACE")
+        search_txt = raw[body_start:sep_idx]
+        replace_txt = raw[rep_start:end_idx]
+        hunks.append((search_txt, replace_txt))
+        pos = next_pos
+
+    if not hunks:
+        return TtcPatchResult(accepted=False, reject_reason="no_hunks")
+    if len(hunks) > max(1, int(cfg.max_hunks)):
+        return TtcPatchResult(accepted=False, reject_reason="too_many_hunks")
+
+    cur = win_norm
+    total_mutated = 0
+    for search_txt, replace_txt in hunks:
+        if not search_txt:
+            return TtcPatchResult(accepted=False, reject_reason="empty_anchor")
+        cnt = cur.count(search_txt)
+        if cnt == 0:
+            return TtcPatchResult(accepted=False, reject_reason="anchor_not_found")
+        if cnt > 1:
+            return TtcPatchResult(accepted=False, reject_reason="anchor_ambiguous")
+        total_mutated += _minimal_changed_span(search_txt, replace_txt)
+        cur = cur.replace(search_txt, replace_txt, 1)
+
+    denom = float(max(len(win_norm), 64))
+    delta_ratio = float(total_mutated) / denom
+    if delta_ratio > float(cfg.max_delta_ratio):
+        return TtcPatchResult(
+            accepted=False,
+            delta_ratio=delta_ratio,
+            reject_reason="delta_exceeded",
+        )
+    if not cur.strip():
+        return TtcPatchResult(accepted=False, reject_reason="empty_result")
+    if ttc_has_meta_leak(cur):
+        return TtcPatchResult(accepted=False, reject_reason="meta_leak")
+    if cfg.check_code_balance and not ttc_check_code_structure(cur):
+        return TtcPatchResult(accepted=False, reject_reason="code_structure_broken")
+
+    return TtcPatchResult(
+        accepted=True,
+        no_change=False,
+        patched_text=cur,
+        hunks_applied=len(hunks),
+        delta_ratio=delta_ratio,
+    )
+
+
+def ttc_build_refine_prompt(
+    user_prompt: str,
+    route_name: str,
+    drafts: Sequence[str],
+    max_ctx_tokens: int = 32768,
+) -> str:
+    """Build context-aware whole-draft synthesis prompt (never mid-truncates drafts)."""
+    cleans = [ttc_strip_think(d).strip() for d in drafts if ttc_strip_think(d).strip()]
+    if len(cleans) < 2:
+        return ""
+    max_draft_tok = max(_estimate_tokens_conservative(d) for d in cleans)
+    out_reserve = max(256, int(1.25 * max_draft_tok))
+    prompt_budget = max_ctx_tokens - out_reserve
+    if prompt_budget <= 256:
+        return ""
+
+    def _render(chosen_drafts: Sequence[str]) -> str:
+        parts = [
+            "You are synthesizing a single superior final response from multiple independent "
+            "drafts to the user request below. Combine the most accurate insights, edge-case "
+            "checks, and concrete details while eliminating errors or contradictions. Write "
+            "directly to the user as a standalone response — NEVER mention drafts, candidates, "
+            "or comparison commentary.\n\n"
+            f"### Route\n{route_name or 'review'}\n\n"
+            f"### User Request\n{user_prompt}\n\n"
+        ]
+        for idx, d in enumerate(chosen_drafts, start=1):
+            parts.append(f"### Draft {idx}\n{d}\n\n")
+        parts.append("### Final Synthesized Response\n")
+        return "".join(parts)
+
+    candidates_sets = [cleans] if len(cleans) <= 2 else [cleans, cleans[:2]]
+    for subset in candidates_sets:
+        prompt = _render(subset)
+        if _estimate_tokens_conservative(prompt) <= prompt_budget:
+            return prompt
+    return ""
+
+
+# ---------------------------------------------------------------------------
 # Live In-Flight Active-Branch Tracker (Thread & Asyncio Safe)
 # ---------------------------------------------------------------------------
 
@@ -1032,9 +1608,9 @@ def _pick_fallback_branch(snaps: list[TtcBranchSnapshot]) -> int:
 
 def _sum_usage(
     snaps: list[TtcBranchSnapshot],
-    judge_resp: dict[str, Any] | None,
+    extra_resps: dict[str, Any] | list[dict[str, Any]] | None,
 ) -> dict[str, int]:
-    """Sum token usage across all branches + optional judge call (1-to-1 Radiance PR #772)."""
+    """Sum token usage across all branches + optional judge/patch/refine calls."""
     prompt_tokens = 0
     completion_tokens = 0
     prompt_seen = False
@@ -1049,10 +1625,17 @@ def _sum_usage(
             prompt_seen = True
         completion_tokens += int(u.get("completion_tokens", 0) or 0)
 
-    if judge_resp is not None and isinstance(judge_resp.get("usage"), dict):
-        ju = judge_resp["usage"]
-        prompt_tokens += int(ju.get("prompt_tokens", 0) or 0)
-        completion_tokens += int(ju.get("completion_tokens", 0) or 0)
+    extras: list[dict[str, Any]] = []
+    if isinstance(extra_resps, dict):
+        extras = [extra_resps]
+    elif isinstance(extra_resps, list):
+        extras = [r for r in extra_resps if isinstance(r, dict)]
+
+    for er in extras:
+        ju = er.get("usage")
+        if isinstance(ju, dict):
+            prompt_tokens += int(ju.get("prompt_tokens", 0) or 0)
+            completion_tokens += int(ju.get("completion_tokens", 0) or 0)
 
     return {
         "prompt_tokens": prompt_tokens,
@@ -1108,6 +1691,38 @@ class TtcOrchestrator:
             "vllm_xargs": {"control_vector": "off"},
         }
         return jp
+
+    def _make_patch_payload(
+        self,
+        base_payload: dict[str, Any],
+        patch_prompt: str,
+    ) -> dict[str, Any]:
+        req_max = int(base_payload.get("max_tokens") or base_payload.get("max_completion_tokens") or 1024)
+        return {
+            "model": base_payload.get("model", ""),
+            "messages": [{"role": "user", "content": patch_prompt}],
+            "temperature": 0.0,
+            "max_tokens": min(max(256, req_max), 2048),
+            "stream": False,
+            "n": 1,
+            "vllm_xargs": {"control_vector": "off"},
+        }
+
+    def _make_refine_payload(
+        self,
+        base_payload: dict[str, Any],
+        refine_prompt: str,
+    ) -> dict[str, Any]:
+        req_max = int(base_payload.get("max_tokens") or base_payload.get("max_completion_tokens") or 2048)
+        return {
+            "model": base_payload.get("model", ""),
+            "messages": [{"role": "user", "content": refine_prompt}],
+            "temperature": 0.0,
+            "max_tokens": min(max(512, req_max), 8192),
+            "stream": False,
+            "n": 1,
+            "vllm_xargs": {"control_vector": "off"},
+        }
 
     async def run_branches_and_select(
         self,
@@ -1226,11 +1841,40 @@ class TtcOrchestrator:
                 cancel_events[i].set()
                 _release_one(i)
 
-        # ---- Winner selection: majority consensus OR 1-shot non-recursive internal judge ----
+        # ---- Winner selection: majority / tiebreak / agreement gate / patch / refine / judge ----
         winner_idx = 0
         judge_calls = 0
-        judge_resp: dict[str, Any] | None = None
+        extra_resps: list[dict[str, Any]] = []
         strategy = ""
+        effective_n_out = n
+        override_content: str | None = None
+
+        async def _run_judge_pick(
+            mode_for_judge: TtcMode,
+            cands: list[TtcJudgeCandidate],
+        ) -> tuple[int, bool]:
+            nonlocal judge_calls
+            if progress_cb is not None:
+                res_cb = progress_cb(": ttc-judge\n\n")
+                if asyncio.iscoroutine(res_cb):
+                    await res_cb
+            judge_calls += 1
+            self.tracker.acquire(1)
+            j_cancel = asyncio.Event()
+            try:
+                jp = self._make_judge_payload(base_payload, mode_for_judge, user_prompt, cands)
+                j_status, j_data, _j_err = await _invoke_inner_asgi(
+                    self.app, base_scope, jp, j_cancel
+                )
+            finally:
+                self.tracker.release(1)
+            if j_status == 200 and j_data is not None:
+                extra_resps.append(j_data)
+                j_content, _, _ = _extract_choice_content(j_data)
+                picked = ttc_parse_judge_winner(j_content, len(cands))
+                if 0 <= picked < len(cands):
+                    return cands[picked].branch_index, True
+            return cands[0].branch_index, False
 
         if early_stopped:
             winner_idx = early_cons.winner_index
@@ -1240,6 +1884,178 @@ class TtcOrchestrator:
             if cons.has_majority:
                 winner_idx = cons.winner_index
                 strategy = "math_majority"
+            elif ttc_should_spawn_math_tiebreak(snaps, n):
+                # Math +1 shared-KV tie-breaker (e.g. 1-1 at N=2 -> spawn 3rd branch!)
+                kv_u, kv_c, kv_t = self.tracker.kv_snapshot()
+                tb_allowed = ttc_compute_elastic_n(
+                    TtcElasticInput(
+                        requested_n=2,
+                        elastic=resolved.elastic,
+                        max_ttc_seqs=self.config.max_ttc_seqs,
+                        active_seqs=self.tracker.active_seqs,
+                        kv_tokens_used=kv_u,
+                        kv_tokens_cached=kv_c,
+                        kv_tokens_total=kv_t,
+                        kv_safety_floor=self.config.kv_safety_floor,
+                        kv_caution_floor=self.config.kv_caution_floor,
+                    )
+                )
+                if tb_allowed >= 2 or self.config.max_ttc_seqs == 0:
+                    if progress_cb is not None:
+                        res_cb = progress_cb(": ttc-tiebreak\n\n")
+                        if asyncio.iscoroutine(res_cb):
+                            await res_cb
+                    tb_idx = n
+                    tb_snap = TtcBranchSnapshot(index=tb_idx)
+                    tb_cancel = asyncio.Event()
+                    self.tracker.acquire(1)
+                    try:
+                        bp_tb = self._make_branch_payload(base_payload, tb_idx)
+                        tb_status, tb_data, tb_err = await _invoke_inner_asgi(
+                            self.app, base_scope, bp_tb, tb_cancel
+                        )
+                    finally:
+                        self.tracker.release(1)
+                    tb_snap.closed = True
+                    if tb_status == 200 and tb_data is not None:
+                        tb_snap.raw_response = tb_data
+                        c_tb, _, fs_tb = _extract_choice_content(tb_data)
+                        tb_snap.content = c_tb
+                        tb_snap.finished_stop = fs_tb
+                        tb_snap.extracted = ttc_normalize_math_answer(ttc_extract_math_answer(c_tb))
+                    else:
+                        tb_snap.error = tb_err or f"HTTP {tb_status}"
+                    snaps.append(tb_snap)
+                    effective_n_out = n + 1
+                    cons_tb = ttc_check_math_majority(snaps, effective_n_out)
+                    if cons_tb.has_majority:
+                        winner_idx = cons_tb.winner_index
+                        strategy = "math_majority_tiebreak"
+
+        if not strategy and resolved.mode == TtcMode.PATCH:
+            agr = ttc_check_draft_agreement(snaps, route_name=resolved.route_name)
+            if agr.all_agree and 0 <= agr.winner_index < len(snaps):
+                winner_idx = agr.winner_index
+                strategy = "patch_agree"
+            else:
+                candidates = _collect_judge_candidates(TtcMode.GENERAL, snaps)
+                if len(candidates) <= 1:
+                    winner_idx = (
+                        candidates[0].branch_index if candidates else _pick_fallback_branch(snaps)
+                    )
+                    strategy = "patch_single"
+                else:
+                    winner_idx, _ok_j = await _run_judge_pick(TtcMode.GENERAL, candidates)
+                    win_text = snaps[winner_idx].content
+                    competitors = [
+                        c.text for c in candidates if c.branch_index != winner_idx and c.text
+                    ]
+                    patch_prompt = ttc_build_patch_prompt(
+                        user_prompt,
+                        resolved.route_name,
+                        win_text,
+                        competitors,
+                        max_ctx_tokens=self.config.max_model_len,
+                    )
+                    if not patch_prompt:
+                        strategy = "patch_fallback"
+                    else:
+                        if progress_cb is not None:
+                            res_cb = progress_cb(": ttc-patch\n\n")
+                            if asyncio.iscoroutine(res_cb):
+                                await res_cb
+                        judge_calls += 1
+                        self.tracker.acquire(1)
+                        p_cancel = asyncio.Event()
+                        try:
+                            pp = self._make_patch_payload(base_payload, patch_prompt)
+                            p_status, p_data, _p_err = await _invoke_inner_asgi(
+                                self.app, base_scope, pp, p_cancel
+                            )
+                        finally:
+                            self.tracker.release(1)
+                        if p_status == 200 and p_data is not None:
+                            extra_resps.append(p_data)
+                            p_content, _, _ = _extract_choice_content(p_data)
+                            check_code = resolved.route_name.strip().lower() in (
+                                "code_tech",
+                                "code_review",
+                            )
+                            pres = ttc_apply_patch_hunks(
+                                win_text,
+                                p_content,
+                                TtcPatchOptions(
+                                    max_hunks=self.config.patch_max_hunks,
+                                    max_delta_ratio=self.config.patch_max_delta_ratio,
+                                    check_code_balance=check_code,
+                                ),
+                            )
+                            if pres.accepted:
+                                if pres.no_change:
+                                    strategy = "patch_no_change"
+                                else:
+                                    override_content = pres.patched_text
+                                    strategy = "patch_applied"
+                            else:
+                                strategy = "patch_fallback"
+                        else:
+                            strategy = "patch_fallback"
+
+        if not strategy and resolved.mode == TtcMode.REFINE:
+            agr = ttc_check_draft_agreement(snaps, route_name=resolved.route_name)
+            if agr.all_agree and 0 <= agr.winner_index < len(snaps):
+                winner_idx = agr.winner_index
+                strategy = "refine_agree"
+            else:
+                candidates = _collect_judge_candidates(TtcMode.GENERAL, snaps)
+                winner_idx = (
+                    agr.winner_index
+                    if 0 <= agr.winner_index < len(snaps)
+                    else _pick_fallback_branch(snaps)
+                )
+                if len(candidates) <= 1:
+                    strategy = "refine_single"
+                else:
+                    refine_prompt = ttc_build_refine_prompt(
+                        user_prompt,
+                        resolved.route_name,
+                        [c.text for c in candidates],
+                        max_ctx_tokens=self.config.max_model_len,
+                    )
+                    if not refine_prompt:
+                        strategy = "refine_fallback"
+                    else:
+                        if progress_cb is not None:
+                            res_cb = progress_cb(": ttc-refine\n\n")
+                            if asyncio.iscoroutine(res_cb):
+                                await res_cb
+                        judge_calls += 1
+                        self.tracker.acquire(1)
+                        r_cancel = asyncio.Event()
+                        try:
+                            rp = self._make_refine_payload(base_payload, refine_prompt)
+                            r_status, r_data, _r_err = await _invoke_inner_asgi(
+                                self.app, base_scope, rp, r_cancel
+                            )
+                        finally:
+                            self.tracker.release(1)
+                        if r_status == 200 and r_data is not None:
+                            extra_resps.append(r_data)
+                            r_content, _, _ = _extract_choice_content(r_data)
+                            r_clean = ttc_strip_think(r_content).strip()
+                            rn = resolved.route_name.strip().lower()
+                            ok_struct = True
+                            if rn in ("code_tech", "code_review"):
+                                ok_struct = ttc_check_code_structure(r_clean)
+                            elif rn == "structured_extraction":
+                                ok_struct = ttc_check_json_complete(r_clean)
+                            if r_clean and not ttc_has_meta_leak(r_clean) and ok_struct:
+                                override_content = r_clean
+                                strategy = "refine_synthesized"
+                            else:
+                                strategy = "refine_fallback"
+                        else:
+                            strategy = "refine_fallback"
 
         if not strategy:
             candidates = _collect_judge_candidates(resolved.mode, snaps)
@@ -1249,42 +2065,21 @@ class TtcOrchestrator:
                 )
                 strategy = "math_single" if resolved.mode == TtcMode.MATH else "general_single"
             else:
-                if progress_cb is not None:
-                    res_cb = progress_cb(": ttc-judge\n\n")
-                    if asyncio.iscoroutine(res_cb):
-                        await res_cb
-                judge_calls = 1
-                self.tracker.acquire(1)
-                j_cancel = asyncio.Event()
-                try:
-                    jp = self._make_judge_payload(base_payload, resolved.mode, user_prompt, candidates)
-                    j_status, j_data, _j_err = await _invoke_inner_asgi(
-                        self.app, base_scope, jp, j_cancel
+                winner_idx, ok_j = await _run_judge_pick(resolved.mode, candidates)
+                if ok_j:
+                    strategy = "math_judge" if resolved.mode == TtcMode.MATH else "general_judge"
+                elif extra_resps:
+                    strategy = (
+                        "math_judge_fallback"
+                        if resolved.mode == TtcMode.MATH
+                        else "general_judge_fallback"
                     )
-                finally:
-                    self.tracker.release(1)
-
-                if j_status == 200 and j_data is not None:
-                    judge_resp = j_data
-                    j_content, _, _ = _extract_choice_content(j_data)
-                    picked = ttc_parse_judge_winner(j_content, len(candidates))
-                    if 0 <= picked < len(candidates):
-                        winner_idx = candidates[picked].branch_index
-                        strategy = "math_judge" if resolved.mode == TtcMode.MATH else "general_judge"
-                    else:
-                        winner_idx = candidates[0].branch_index
-                        strategy = (
-                            "math_judge_fallback"
-                            if resolved.mode == TtcMode.MATH
-                            else "general_judge_fallback"
-                        )
                 else:
-                    winner_idx = candidates[0].branch_index
                     strategy = (
                         "math_fallback" if resolved.mode == TtcMode.MATH else "general_fallback"
                     )
 
-        if not (0 <= winner_idx < n) or snaps[winner_idx].raw_response is None:
+        if not (0 <= winner_idx < len(snaps)) or snaps[winner_idx].raw_response is None:
             winner_idx = _pick_fallback_branch(snaps)
 
         winner_raw = snaps[winner_idx].raw_response
@@ -1294,10 +2089,16 @@ class TtcOrchestrator:
             raise RuntimeError(first_err)
 
         final_body = copy.deepcopy(winner_raw)
-        final_body["usage"] = _sum_usage(snaps, judge_resp)
+        if override_content is not None:
+            choices = final_body.get("choices")
+            if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                msg0 = choices[0].get("message")
+                if isinstance(msg0, dict):
+                    msg0["content"] = override_content
+        final_body["usage"] = _sum_usage(snaps, extra_resps)
 
         telemetry = {
-            "X-TTC-Effective-N": str(n),
+            "X-TTC-Effective-N": str(effective_n_out),
             "X-TTC-Strategy": strategy,
             "X-TTC-Cancelled": str(cancelled_branches),
             "X-TTC-Winner": str(winner_idx),

@@ -21,6 +21,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,9 +31,11 @@ import torch
 
 logger = logging.getLogger(__name__)
 
+from .hats_reader import is_hats_bytes
 from .loader import (
     K_CAST_MAX_SEQ_SLOTS,
     K_CAST_MAX_TOKEN_GATES,
+    K_CAST_THINK_MAX_SEQ,
     K_CVEC_MAX_SLOTS,
     K_CVEC_MAX_STACK,
     CastBundle,
@@ -67,16 +70,238 @@ COND_PHASE_DECODE = 3
 
 @dataclass
 class ReasoningConfig:
-    """Token IDs for `<think>` / `</think>` phase tracking."""
+    """Single-token or multi-token BPE `<think>` / `</think>` phase tracking config.
+
+    Mirrors Radiance `ReasoningSpan` (`core/rad_core.h`, `dd18eef6`): supports both
+    special single-token IDs (`open_token_id` / `close_token_id`) and multi-token BPE
+    sequences (`open_seq` / `close_seq`, up to 8 tokens) with boundary-glued first/last
+    variant IDs (e.g., `>\\n`, `>\\n\\n`, `\\n</`).
+    """
 
     open_token_id: int | None = None
     close_token_id: int | None = None
     starts_open: bool = False
     enabled: bool = True
+    open_seq: tuple[int, ...] = ()
+    close_seq: tuple[int, ...] = ()
+    open_first_alt: tuple[int, ...] = ()
+    open_last_alt: tuple[int, ...] = ()
+    close_first_alt: tuple[int, ...] = ()
+    close_last_alt: tuple[int, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.open_seq:
+            self.open_seq = tuple(int(x) for x in self.open_seq[:K_CAST_THINK_MAX_SEQ])
+            if len(self.open_seq) == 1 and self.open_token_id is None:
+                self.open_token_id = self.open_seq[0]
+        elif self.open_token_id is not None and int(self.open_token_id) >= 0:
+            self.open_token_id = int(self.open_token_id)
+            self.open_seq = (self.open_token_id,)
+
+        if self.close_seq:
+            self.close_seq = tuple(int(x) for x in self.close_seq[:K_CAST_THINK_MAX_SEQ])
+            if len(self.close_seq) == 1 and self.close_token_id is None:
+                self.close_token_id = self.close_seq[0]
+        elif self.close_token_id is not None and int(self.close_token_id) >= 0:
+            self.close_token_id = int(self.close_token_id)
+            self.close_seq = (self.close_token_id,)
+
+        self.open_first_alt = tuple(int(x) for x in self.open_first_alt)
+        self.open_last_alt = tuple(int(x) for x in self.open_last_alt)
+        self.close_first_alt = tuple(int(x) for x in self.close_first_alt)
+        self.close_last_alt = tuple(int(x) for x in self.close_last_alt)
+
+    def effective_open_seq(self) -> tuple[int, ...]:
+        if self.open_seq:
+            return self.open_seq
+        if self.open_token_id is not None and self.open_token_id >= 0:
+            return (int(self.open_token_id),)
+        return ()
+
+    def effective_close_seq(self) -> tuple[int, ...]:
+        if self.close_seq:
+            return self.close_seq
+        if self.close_token_id is not None and self.close_token_id >= 0:
+            return (int(self.close_token_id),)
+        return ()
+
+    def has_open_seq(self) -> bool:
+        return len(self.effective_open_seq()) > 0
+
+    def has_close_seq(self) -> bool:
+        return len(self.effective_close_seq()) > 0
+
+    def matches_open_pos(self, idx: int, tok: int) -> bool:
+        seq = self.effective_open_seq()
+        if idx < 0 or idx >= len(seq):
+            return False
+        if tok == seq[idx]:
+            return True
+        if idx == 0 and tok in self.open_first_alt:
+            return True
+        if idx == len(seq) - 1 and tok in self.open_last_alt:
+            return True
+        return False
+
+    def matches_close_pos(self, idx: int, tok: int) -> bool:
+        seq = self.effective_close_seq()
+        if idx < 0 or idx >= len(seq):
+            return False
+        if tok == seq[idx]:
+            return True
+        if idx == 0 and tok in self.close_first_alt:
+            return True
+        if idx == len(seq) - 1 and tok in self.close_last_alt:
+            return True
+        return False
 
     @property
     def known(self) -> bool:
-        return self.enabled and (self.close_token_id is not None)
+        return self.enabled and self.has_close_seq()
+
+
+def cast_resolve_think_sequences(
+    tokenizer: Any,
+    *,
+    open_text: str = "<think>",
+    close_text: str = "</think>",
+    explicit_open: tuple[int, ...] | list[int] = (),
+    explicit_close: tuple[int, ...] | list[int] = (),
+    starts_open: bool = False,
+) -> ReasoningConfig:
+    """Resolve single- or multi-token BPE `<think>` / `</think>` sequences + boundary variants.
+
+    1-to-1 port of Radiance `dd18eef6` `probe_variant`: detects canonical token sequences
+    for `<think>` and `</think>` plus BPE boundary-glued variants (`>\\n`, `>\\n\\n`, `\\n</`,
+    `> `, etc.) so models whose tokenizer glues `>` with trailing newlines still cleanly
+    track reasoning spans and Stage-2 force-close state.
+    """
+
+    def _encode_raw(text: str) -> list[int]:
+        if tokenizer is None:
+            return []
+        enc = getattr(tokenizer, "encode", None)
+        if not callable(enc):
+            return []
+        try:
+            res = enc(text, add_special_tokens=False)
+        except TypeError:
+            res = enc(text)
+        return [int(x) for x in res] if res is not None else []
+
+    def _resolve_canonical(tag: str, explicit: tuple[int, ...] | list[int]) -> tuple[int, ...]:
+        if explicit:
+            return tuple(int(x) for x in explicit[:K_CAST_THINK_MAX_SEQ] if int(x) >= 0)
+        if tokenizer is None or not tag:
+            return ()
+        conv = getattr(tokenizer, "convert_tokens_to_ids", None)
+        unk_id = getattr(tokenizer, "unk_token_id", None)
+        if callable(conv):
+            try:
+                tid = conv(tag)
+                if isinstance(tid, int) and tid >= 0 and (unk_id is None or tid != int(unk_id)):
+                    return (int(tid),)
+            except Exception:
+                pass
+        toks = _encode_raw(tag)
+        if 1 <= len(toks) <= K_CAST_THINK_MAX_SEQ:
+            return tuple(toks)
+        return ()
+
+    # Standalone whitespace/newline token IDs that BPE emits when NOT glued to tag boundaries
+    ws_standalone: set[int] = set()
+    for ws in ("\n", "\n\n", " "):
+        w_ids = _encode_raw(ws)
+        if len(w_ids) == 1:
+            ws_standalone.add(w_ids[0])
+
+    def _probe_variants(tag: str, canonical: tuple[int, ...]) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        if not canonical or tokenizer is None or not tag:
+            return (), ()
+        clen = len(canonical)
+        first_alts: list[int] = []
+        last_alts: list[int] = []
+        variants = (
+            tag + "\n",
+            tag + "\n\n",
+            tag + " ",
+            "\n" + tag,
+            "\n\n" + tag,
+            " " + tag,
+            "\n" + tag + "\n",
+            "\n" + tag + "\n\n",
+        )
+        for v in variants:
+            toks = _encode_raw(v)
+            if not toks:
+                continue
+            # Strip unglued standalone leading/trailing whitespace tokens
+            while len(toks) > clen and toks[0] in ws_standalone:
+                toks.pop(0)
+            while len(toks) > clen and toks[-1] in ws_standalone:
+                toks.pop()
+            if len(toks) != clen:
+                continue
+            if clen == 1:
+                if toks[0] != canonical[0] and toks[0] not in last_alts and len(last_alts) < 8:
+                    last_alts.append(toks[0])
+                continue
+            # Interior tokens must match canonical[1:-1] exactly
+            if tuple(toks[1:-1]) != canonical[1:-1]:
+                continue
+            if toks[0] != canonical[0] and toks[0] not in first_alts and len(first_alts) < 8:
+                first_alts.append(toks[0])
+            if toks[-1] != canonical[-1] and toks[-1] not in last_alts and len(last_alts) < 8:
+                last_alts.append(toks[-1])
+        return tuple(first_alts), tuple(last_alts)
+
+    open_seq = _resolve_canonical(open_text, explicit_open)
+    close_seq = _resolve_canonical(close_text, explicit_close)
+    o_fa, o_la = _probe_variants(open_text, open_seq)
+    c_fa, c_la = _probe_variants(close_text, close_seq)
+
+    return ReasoningConfig(
+        open_token_id=open_seq[0] if len(open_seq) == 1 else None,
+        close_token_id=close_seq[0] if len(close_seq) == 1 else None,
+        starts_open=starts_open,
+        enabled=True,
+        open_seq=open_seq,
+        close_seq=close_seq,
+        open_first_alt=o_fa,
+        open_last_alt=o_la,
+        close_first_alt=c_fa,
+        close_last_alt=c_la,
+    )
+
+
+def _advance_kmp_prefix(
+    seq_len: int,
+    match_fn: Any,
+    hist: list[int],
+    tok: int,
+) -> tuple[int, bool]:
+    """KMP-style rolling prefix matcher supporting multi-token BPE tags & boundary alts."""
+    if seq_len <= 0:
+        hist.clear()
+        return 0, False
+    if seq_len == 1:
+        hist.clear()
+        return 0, bool(match_fn(0, tok))
+
+    window = (hist + [int(tok)])[-seq_len:]
+    if len(window) == seq_len and all(match_fn(i, window[i]) for i in range(seq_len)):
+        hist.clear()
+        return 0, True
+
+    max_k = min(len(window), seq_len - 1)
+    for k in range(max_k, 0, -1):
+        start = len(window) - k
+        if all(match_fn(i, window[start + i]) for i in range(k)):
+            hist[:] = window[start:]
+            return k, False
+
+    hist.clear()
+    return 0, False
 
 
 @dataclass
@@ -110,6 +335,15 @@ class RequestState:
     think_done: bool = False
     prompt_closed_think: bool = False
 
+    # Multi-token BPE rolling prefix match state + Stage-2 deterministic force-close tracking:
+    open_matched: int = 0
+    close_matched: int = 0
+    open_hist: list[int] = field(default_factory=list)
+    close_hist: list[int] = field(default_factory=list)
+    think_exit_force_pos: int = 0
+    last_think_exit_full_force: bool = False
+    last_think_exit_target_pos: int = -1
+
     # Last step's preview PID scores `[num_step_tokens, K]` for commit-only update:
     last_pid_scores: torch.Tensor | None = None
     last_pid_u: torch.Tensor | None = None
@@ -121,6 +355,14 @@ class RequestState:
 
     def _init_think_state(self) -> None:
         r = self.reasoning
+        self.open_matched = 0
+        self.close_matched = 0
+        self.open_hist.clear()
+        self.close_hist.clear()
+        self.think_exit_force_pos = 0
+        self.last_think_exit_full_force = False
+        self.last_think_exit_target_pos = -1
+
         if not r.known:
             self.in_think = False
             self.think_body_tokens = 0
@@ -128,22 +370,44 @@ class RequestState:
             self.think_done = False
             self.prompt_closed_think = False
             return
-        # Mirror Radiance `prompt_closed_think`: check last 6 prompt tokens for close_token_id
-        # when starts_open is False.
-        tail = self.prompt_token_ids[-6:] if len(self.prompt_token_ids) > 6 else self.prompt_token_ids
-        if not r.starts_open and r.close_token_id in tail:
+
+        if r.starts_open:
+            self.prompt_closed_think = False
+            self.in_think = True
+            self.think_body_tokens = 0
+            self.think_done = False
+            return
+
+        # Mirror Radiance `prompt_closed_think` / prompt-tail open detection for both
+        # single-token and multi-token BPE `<think>` / `</think>` sequences.
+        open_len = len(r.effective_open_seq())
+        close_len = len(r.effective_close_seq())
+        tail_w = max(6, max(open_len, close_len) + 4)
+        tail = self.prompt_token_ids[-tail_w:] if len(self.prompt_token_ids) > tail_w else self.prompt_token_ids
+
+        o_hist: list[int] = []
+        c_hist: list[int] = []
+        last_event = ""
+        for tok in tail:
+            if open_len > 0:
+                _, o_done = _advance_kmp_prefix(open_len, r.matches_open_pos, o_hist, int(tok))
+                if o_done:
+                    last_event = "open"
+                    c_hist.clear()
+            if close_len > 0:
+                _, c_done = _advance_kmp_prefix(close_len, r.matches_close_pos, c_hist, int(tok))
+                if c_done:
+                    last_event = "close"
+                    o_hist.clear()
+
+        if last_event == "close":
             self.prompt_closed_think = True
             self.in_think = False
             self.think_done = True
             self.think_body_tokens = 0
             return
         self.prompt_closed_think = False
-        if r.starts_open:
-            self.in_think = True
-            self.think_body_tokens = 0
-            self.think_done = False
-        elif r.open_token_id is not None and r.open_token_id in tail:
-            # Prompt ended with `<think>` open tag
+        if last_event == "open":
             self.in_think = True
             self.think_body_tokens = 0
             self.think_done = False
@@ -153,27 +417,48 @@ class RequestState:
             self.think_done = False
 
     def commit_tokens(self, new_token_ids: list[int]) -> None:
-        """Advance committed token history and `<think>`/`</think>` phase machine."""
+        """Advance committed token history and single-/multi-token `<think>`/`</think>` state."""
         self.just_closed_think = False
         if not new_token_ids:
             return
         r = self.reasoning
+        open_len = len(r.effective_open_seq())
+        close_len = len(r.effective_close_seq())
         for idx, tok in enumerate(new_token_ids):
-            self.output_token_ids.append(int(tok))
+            itok = int(tok)
+            self.output_token_ids.append(itok)
             if not r.known or self.prompt_closed_think or self.think_done:
                 continue
             if not self.in_think:
-                if r.open_token_id is not None and tok == r.open_token_id:
+                opened = False
+                if open_len > 0:
+                    self.open_matched, opened = _advance_kmp_prefix(
+                        open_len, r.matches_open_pos, self.open_hist, itok
+                    )
+                if opened:
                     self.in_think = True
                     self.think_body_tokens = 0
-                elif r.close_token_id is not None and tok == r.close_token_id:
-                    self.think_done = True
-                    if idx + 1 == len(new_token_ids):
-                        self.just_closed_think = True
+                    self.close_matched = 0
+                    self.close_hist.clear()
+                elif close_len > 0:
+                    self.close_matched, closed = _advance_kmp_prefix(
+                        close_len, r.matches_close_pos, self.close_hist, itok
+                    )
+                    if closed:
+                        self.think_done = True
+                        self.open_matched = 0
+                        self.open_hist.clear()
+                        self.think_exit_force_pos = 0
+                        if idx + 1 == len(new_token_ids):
+                            self.just_closed_think = True
             else:
-                if r.close_token_id is not None and tok == r.close_token_id:
+                self.close_matched, closed = _advance_kmp_prefix(
+                    close_len, r.matches_close_pos, self.close_hist, itok
+                )
+                if closed:
                     self.in_think = False
                     self.think_done = True
+                    self.think_exit_force_pos = 0
                     if idx + 1 == len(new_token_ids):
                         self.just_closed_think = True
                 else:
@@ -209,6 +494,10 @@ class BatchControlPlan:
     pass_slots: list[dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = field(
         default_factory=list
     )
+
+    # Optional built-in conditional auto_refusal embedded inside the active CAST .hats slot
+    embedded_refusal_slot: str | None = None
+    embedded_refusal_rows: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
     # Row slice per request for commit-only PID updates: req_id -> (start_row, end_row)
     req_row_spans: dict[str, tuple[int, int]] = field(default_factory=dict)
@@ -361,6 +650,13 @@ class ControlVectorRegistry:
             )
             if self._default_cast_name is None or entry.name == AUTO_SLOT_NAME:
                 self._default_cast_name = entry.name
+            if entry.cv.embedded_auto_refusal is not None:
+                self._cond_active[entry.slot_id] = torch.zeros(
+                    (self.max_seq_slots,), dtype=torch.int32, device=self.device
+                )
+                self._cond_score[entry.slot_id] = torch.zeros(
+                    (self.max_seq_slots,), dtype=torch.float32, device=self.device
+                )
         else:
             self._cond_active[entry.slot_id] = torch.zeros(
                 (self.max_seq_slots,), dtype=torch.int32, device=self.device
@@ -598,11 +894,12 @@ class ControlVectorRegistry:
             try:
                 blob_dir = self.sync_file.with_name(f"{self.sync_file.stem}_blobs")
                 blob_dir.mkdir(parents=True, exist_ok=True)
-                blob_path = blob_dir / f"{name}_{cv.salt:016x}.gguf"
+                ext = ".hats" if is_hats_bytes(gguf_bytes) else ".gguf"
+                blob_path = blob_dir / f"{name}_{cv.salt:016x}{ext}"
                 tmp_blob = blob_path.with_suffix(f".tmp.{os.getpid()}")
                 tmp_blob.write_bytes(gguf_bytes)
                 os.replace(tmp_blob, blob_path)
-                if sidecar_json is not None:
+                if sidecar_json is not None and ext == ".gguf":
                     blob_path.with_suffix(".json").write_text(
                         json.dumps(sidecar_json, indent=2), encoding="utf-8"
                     )
@@ -614,18 +911,33 @@ class ControlVectorRegistry:
         return entry
 
     def load_directory(self, directory: str | Path, *, _write_manifest: bool = True) -> list[str]:
-        """Auto-discover and load all `.gguf` control vectors in a directory.
+        """Auto-discover and load all single-file `.hats` and legacy `.gguf` control vectors.
 
-        A CAST bundle is registered under `"auto"` (plus its stem if another CAST
-        bundle is already present); other vectors are registered under their stem
-        (stripping `.control-vector` suffix if present).
+        `.hats` files are loaded first; a legacy `.gguf` sharing the same base stem is
+        skipped if its `.hats` equivalent was already loaded. A CAST bundle is registered
+        under `"auto"` (plus its stem if another CAST bundle is already present); other
+        vectors are registered under their stem (stripping `.control-vector` and `-v<N>`).
         """
         loaded: list[str] = []
         root = Path(directory)
         if not root.is_dir():
             return loaded
-        for gguf in sorted(root.glob("*.gguf")):
-            abs_path = str(gguf.resolve())
+
+        def _base_stem(p: Path) -> str:
+            s = p.stem
+            if s.endswith(".control-vector"):
+                s = s[: -len(".control-vector")]
+            return s
+
+        seen_stems: set[str] = set()
+        candidates = list(sorted(root.glob("*.hats"))) + list(sorted(root.glob("*.gguf")))
+        for cpath in candidates:
+            stem = _base_stem(cpath)
+            # Strip trailing -v<N> version tag when deduplicating against legacy .gguf
+            dedup_stem = re.sub(r"-v[1-9][0-9]*$", "", stem) if cpath.suffix == ".hats" else stem
+            if cpath.suffix == ".gguf" and dedup_stem in seen_stems:
+                continue
+            abs_path = str(cpath.resolve())
             cv = load_control_vector(
                 gguf_path=abs_path,
                 n_embd=self.n_embd,
@@ -634,9 +946,6 @@ class ControlVectorRegistry:
                 arch=self.arch or None,
                 device=self.device,
             )
-            stem = gguf.stem
-            if stem.endswith(".control-vector"):
-                stem = stem[: -len(".control-vector")]
             if cv.mode == CvecMode.CAST and AUTO_SLOT_NAME not in self._slots:
                 slot_name = AUTO_SLOT_NAME
             else:
@@ -644,6 +953,7 @@ class ControlVectorRegistry:
             entry = self.register(slot_name, cv, source=abs_path)
             entry.manifest_path = abs_path
             loaded.append(slot_name)
+            seen_stems.add(dedup_stem)
         if _write_manifest and loaded:
             self.write_sync_manifest()
         return loaded
@@ -775,10 +1085,24 @@ class ControlVectorRegistry:
                         "post_tool_token": c.post_tool_token,
                         "route_names": c.route_names,
                         "expert_names": c.expert_names,
+                        "has_embedded_auto_refusal": cv.embedded_auto_refusal is not None,
+                        **({"ttc_route_n": list(c.ttc_route_n)} if c.ttc_route_n else {}),
+                        **({"ttc_route_mode": list(c.ttc_route_mode)} if c.ttc_route_mode else {}),
                         "think_exit": (
                             {
                                 "enabled": c.think_exit.enabled,
+                                "think_open_token": c.think_exit.think_open_token,
                                 "think_close_token": c.think_exit.think_close_token,
+                                **(
+                                    {"think_open_tokens": list(c.think_exit.think_open_seq)}
+                                    if len(c.think_exit.think_open_seq) > 1
+                                    else {}
+                                ),
+                                **(
+                                    {"think_close_tokens": list(c.think_exit.think_close_seq)}
+                                    if len(c.think_exit.think_close_seq) > 1
+                                    else {}
+                                ),
                                 "min_think_tokens": c.think_exit.min_think_tokens,
                                 "pid_gate_index": c.think_exit.pid_gate_index,
                                 "pid_threshold": c.think_exit.pid_threshold,
@@ -941,6 +1265,9 @@ class ControlVectorRegistry:
                 self._cast_pid_state[entry.name][card].zero_()
                 if entry.name in self._cast_pid_last_u:
                     self._cast_pid_last_u[entry.name][card].zero_()
+                if entry.slot_id in self._cond_active:
+                    self._cond_active[entry.slot_id][card] = 0
+                    self._cond_score[entry.slot_id][card] = 0.0
             for sname in spec.stack_slots:
                 entry = self._slots[sname]
                 entry.in_use += 1
@@ -1057,6 +1384,12 @@ class ControlVectorRegistry:
                 if active_cast_name is not None and active_cast_name in self._slots
                 else None
             )
+            has_embedded_refusal = bool(
+                active_cast_name is not None
+                and active_cast_name in self._slots
+                and self._slots[active_cast_name].cv.embedded_auto_refusal is not None
+            )
+            emb_ref_acc: tuple[list[int], list[int], list[int]] = ([], [], [])
 
             # Accumulate per-pass slot rows
             # pass_acc[p][slot_name] = (rows_list, cards_list, cond_phases_list)
@@ -1100,6 +1433,27 @@ class ControlVectorRegistry:
                         bucket[0].append(k)
                         bucket[1].append(st.card)
                         bucket[2].append(cph)
+
+                # --- Built-in embedded auto_refusal inside single-file .hats CAST slot ---
+                if (
+                    has_embedded_refusal
+                    and st.spec.use_cast
+                    and st.spec.cast_slot_name == active_cast_name
+                    and 0 <= st.card < self.max_seq_slots
+                ):
+                    for k in range(b, min(end, n_tok)):
+                        pos = pos_list[k]
+                        if prompt_len <= 0:
+                            cph = COND_PHASE_DECODE
+                        elif pos < prompt_len - 1:
+                            cph = COND_PHASE_EARLY_PREFILL
+                        elif pos == prompt_len - 1:
+                            cph = COND_PHASE_PREFILL_LAST
+                        else:
+                            cph = COND_PHASE_DECODE
+                        emb_ref_acc[0].append(k)
+                        emb_ref_acc[1].append(st.card)
+                        emb_ref_acc[2].append(cph)
 
                 # --- CAST slot (`d_cast_on_rows`) ---
                 if (
@@ -1190,6 +1544,14 @@ class ControlVectorRegistry:
                 else None
             )
             has_cast = cast_on_t is not None and bool(torch.any(cast_on_t != 0).item())
+            emb_ref_rows_t: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+            if has_embedded_refusal and emb_ref_acc[0]:
+                emb_ref_rows_t = (
+                    torch.tensor(emb_ref_acc[0], dtype=torch.long, device=self.device),
+                    torch.tensor(emb_ref_acc[1], dtype=torch.long, device=self.device),
+                    torch.tensor(emb_ref_acc[2], dtype=torch.int32, device=self.device),
+                )
+
             return BatchControlPlan(
                 num_tokens=n_tok,
                 req_ids=list(req_ids),
@@ -1200,6 +1562,8 @@ class ControlVectorRegistry:
                 has_cast=has_cast,
                 cast_slot_name=active_cast_name if has_cast else None,
                 pass_slots=pass_slots,
+                embedded_refusal_slot=active_cast_name if emb_ref_rows_t is not None else None,
+                embedded_refusal_rows=emb_ref_rows_t,
                 req_row_spans=req_row_spans,
             )
 
@@ -1218,6 +1582,7 @@ class ControlVectorRegistry:
         prefix `0..n_committed-1` mutates `pid_state`, so rejected draft suffixes
         leave ZERO trace in PID state!
         """
+        from .logits_processor import cast_think_exit_advance_force_pos
         from .runtime import cast_pid_commit_rows
 
         total_pid_updates = 0
@@ -1262,5 +1627,26 @@ class ControlVectorRegistry:
                         if plan.pid_preview_u is not None:
                             st.last_pid_u = plan.pid_preview_u[b : b + n_rows].detach().clone()
                 if new_toks:
+                    # Resolve active multi-token close_seq (if any) BEFORE committing tokens so
+                    # think_exit_force_pos advances/resets in exact lockstep with accepted tokens.
+                    eff_close_seq: tuple[int, ...] = st.reasoning.effective_close_seq()
+                    if cast_entry is not None and cast_entry.cv.cast is not None:
+                        te_cfg = cast_entry.cv.cast.think_exit_for_effort(st.reasoning_effort)
+                        if te_cfg.resolved_close_seq():
+                            eff_close_seq = te_cfg.resolved_close_seq()
+                    was_ff = st.last_think_exit_full_force
+                    target_pos = st.last_think_exit_target_pos
+                    st.last_think_exit_full_force = False
+                    st.last_think_exit_target_pos = -1
+
                     st.commit_tokens(new_toks)
+                    st.think_exit_force_pos = cast_think_exit_advance_force_pos(
+                        st.think_exit_force_pos,
+                        eff_close_seq,
+                        st.reasoning,
+                        new_toks,
+                        row_full_force=was_ff,
+                        target_pos=target_pos,
+                        think_done=st.think_done,
+                    )
         return total_pid_updates

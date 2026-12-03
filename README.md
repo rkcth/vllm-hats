@@ -1,4 +1,49 @@
 <!-- markdownlint-disable MD001 MD041 -->
+## vllm-hats
+
+`vllm-hats` extends upstream vLLM with native **`.hats` v1.0** dynamic control-vector routing (**CAST v3+**) and **KV-shared parallel Test-Time Compute (TTC)** — fully compatible with CUDA Graphs, `torch.compile`, continuous batching, and OpenAI-compatible serving.
+
+### What `vllm-hats` Adds on Top of Upstream vLLM
+
+- **Single-file `.hats` v1.0 bundles + built-in conditional `auto_refusal`:** Auto-discovers `.hats` v1.0 bundles (before legacy `.control-vector.gguf` + `.json` sidecars), verifies whole-file SHA-256 integrity, and automatically activates embedded conditional `auto_refusal` in `auto` mode — while staying 100% backward-compatible with legacy `.gguf` + `.json` vectors.
+- **CAST v3+ Dynamic Routing & Steering:** Rank-R subspace OOD abstention, `additive` / `norm_preserving` / `clamped_norm_preserving` geometries, dynamic Top-2 blending, and commit-only speculative-rollback-safe Leaky-PID token gates.
+- **Stage-2 Zero-KV `</think>` Exit:** Sampler-side logit nudging and deterministic multi-step force-close supporting both single-token and multi-token BPE `<think>` / `</think>` sequences (including boundary-glued newline variants like `>\n` and `>\n\n`), soft-ramp HTML tag non-hijack (`</div>` / `</code>` safe), and per-effort `think_exit_by_effort` (`low` / `medium` / `high` / `xhigh`).
+- **Native KV-Shared Parallel TTC:** In-process shared-prefix parallel sampling with **Pure Room + KV Safety** Elastic `N` admission (no premature occupancy throttling), instant async sibling cancellation on strict math majority, **Math +1 shared-KV tie-breaker**, and per-route **`Refine`** (whole-draft synthesis) & disagreement-gated **`Pick + Targeted Patch`** (bracket-balanced minimal hunks with unpatched-winner fail-safe fallback).
+- **Full CUDA Graph & `torch.compile` Compatibility:** Fixed-address static GPU buffers with zero graph breaks, zero host syncs, and bit-exact `0.0f` no-op preservation on unsteered and padding rows.
+- **OpenAI-Compatible Control & Management API:** Per-request `control_vector` body field or `X-Control-Vector` header (`"auto"`, `"off"`, `["auto", "slot"]`), `X-TTC-*` headers / `"ttc"` JSON options, and live `/v1/control-vectors` & `/admin/control-vectors` management endpoints.
+
+### Quickstart: Serve Any Hugging Face Model with a Standalone `.hats` Bundle
+
+```bash
+# 1. Place one or more standalone `.hats` files in a local directory (e.g. ./hats/)
+mkdir -p ./hats
+# Download a pre-forged `.hats` bundle from https://huggingface.co/rkcth/LLM-Hats into ./hats/
+
+# 2. Serve any compatible Hugging Face model with `.hats` auto-routing enabled by default
+vllm serve <org>/<model> \
+  --control-vector-dir ./hats \
+  --control-vector-default
+
+# 3. Call the OpenAI-compatible API (override per request with X-Control-Vector / X-TTC-*)
+curl http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "X-Control-Vector: auto" \
+  -H "X-TTC-Mode: auto" \
+  -H "X-TTC-N: 3" \
+  -d '{
+    "model": "<org>/<model>",
+    "messages": [{"role": "user", "content": "Solve: find the remainder when 2^100 is divided by 1000."}]
+  }'
+```
+
+### Ecosystem & Links
+
+- **Standalone pre-forged `.hats` bundles:** [huggingface.co/rkcth/LLM-Hats](https://huggingface.co/rkcth/LLM-Hats) (`qwen3.8-27b-v2.hats`, `qwen3.8-flash-next-v2.hats`, `ripple-65b-v2.hats`, `gemma-4-31b-it-v2.hats`, `gemma-4-12b-it-v3.hats`)
+- **Forge your own `.hats` for any model:** [github.com/rkcth/hats-forge](https://github.com/rkcth/hats-forge)
+- **Radiance Omni (native C++/HIP/CUDA engine):** [codeberg.org/rkcth/radiance-omni](https://codeberg.org/rkcth/radiance-omni)
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/vllm-project/vllm/main/docs/assets/logos/vllm-logo-text-dark.png">

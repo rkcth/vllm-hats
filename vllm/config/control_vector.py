@@ -17,10 +17,10 @@ class ControlVectorConfig:
     """Configuration for runtime activation-steering control vectors (CAST v3+ / project / add)."""
 
     control_vector_dir: str | None = None
-    """Directory containing `.control-vector.gguf` + `.json` sidecar files to load at startup."""
+    """Directory containing single-file `.hats` v1.0 or legacy `.control-vector.gguf` + `.json` files to load at startup."""
 
     control_vector_files: list[str] = field(default_factory=list)
-    """Optional explicit `name=/path/to/vector.gguf` mappings to load at startup."""
+    """Optional explicit `name=/path/to/bundle.hats` (or `.gguf`) mappings to load at startup."""
 
     control_vector_default: bool = False
     """If True, enable the `default` (or `auto`) control vector when a request omits `control_vector`."""
@@ -38,7 +38,7 @@ class ControlVectorConfig:
     """Optional `</think>` closing token ID for CAST phase-aware steering."""
 
     ttc_default_mode: str = "off"
-    """Default native KV-shared parallel TTC mode (`off`, `auto`, `math`, `general`)."""
+    """Default native KV-shared parallel TTC mode (`off`, `auto`, `math`, `general`, `patch`, `refine`)."""
 
     ttc_max_n: int = 1
     """Default maximum parallel TTC branches per request (`1..16`, default `1` = off)."""

@@ -917,6 +917,33 @@ class CastV3RuntimeEngine:
                 if _trace_enabled() and cv.has_condition and layer_idx == cv.condition_layer:
                     self._record_cond_trace(entry.name, entry.slot_id, r_cards, r_cph)
 
+        # --- Step 1b: Built-in single-file `.hats` embedded conditional auto_refusal ---
+        if plan.embedded_refusal_slot is not None and plan.embedded_refusal_rows is not None:
+            ref_entry = self.registry.get(plan.embedded_refusal_slot)
+            if ref_entry is not None and ref_entry.cv.embedded_auto_refusal is not None:
+                ref_cv = ref_entry.cv.embedded_auto_refusal
+                if ref_cv.covers(layer_idx) or (
+                    ref_cv.has_condition and layer_idx == ref_cv.condition_layer
+                ):
+                    if ref_cv.dir.device != device:
+                        self.registry.to(device)
+                    er_idx, er_cards, er_cph = plan.embedded_refusal_rows
+                    h_slice, m = hc_project(
+                        h_slice,
+                        ref_cv,
+                        layer_idx,
+                        er_idx.to(device),
+                        hc=hc,
+                        cards=er_cards.to(device),
+                        cond_phases=er_cph.to(device),
+                        cond_active=self.registry.cond_active(ref_entry.slot_id),
+                        cond_score=self.registry.cond_score(ref_entry.slot_id),
+                        use_fp64_accum=self.use_fp64_accum,
+                    )
+                    mod_slice |= m
+                    if _trace_enabled() and ref_cv.has_condition and layer_idx == ref_cv.condition_layer:
+                        self._record_cond_trace(f"{ref_entry.name}#auto_refusal", ref_entry.slot_id, er_cards, er_cph)
+
         # --- Step 2 & 3: CAST route + PID preview + CAST add ---
         if plan.has_cast and plan.cast_slot_name is not None and plan.cast_on_rows is not None:
             entry = self.registry.get(plan.cast_slot_name)

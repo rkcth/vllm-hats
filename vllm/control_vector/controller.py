@@ -421,7 +421,11 @@ class VLLMCastV3Controller:
             selector = extract_control_vector_selector(sp)
             max_tokens = int(getattr(sp, "max_tokens", 0) or 0) if sp is not None else 0
             reasoning_effort = extract_reasoning_effort(sp)
-            prompt_ids = list(getattr(req_data, "prompt_token_ids", None) or [])
+            prompt_ids = list(
+                getattr(req_data, "prompt_token_ids", None)
+                or getattr(req_data, "prefill_token_ids", None)
+                or []
+            )
             try:
                 if selector is not None or self.registry.default_enabled:
                     self.registry.add_request(
@@ -600,9 +604,15 @@ def _build_controller_from_env() -> VLLMCastV3Controller:
     n_hc = int(os.environ.get("VLLM_CAST_V3_HC", "1"))
     open_tok = os.environ.get("VLLM_CAST_V3_THINK_OPEN")
     close_tok = os.environ.get("VLLM_CAST_V3_THINK_CLOSE")
+    open_seq_env = os.environ.get("VLLM_CAST_V3_THINK_OPEN_TOKENS", "").strip()
+    close_seq_env = os.environ.get("VLLM_CAST_V3_THINK_CLOSE_TOKENS", "").strip()
+    open_seq = tuple(int(x.strip()) for x in open_seq_env.split(",") if x.strip()) if open_seq_env else ()
+    close_seq = tuple(int(x.strip()) for x in close_seq_env.split(",") if x.strip()) if close_seq_env else ()
     reasoning = ReasoningConfig(
         open_token_id=int(open_tok) if open_tok else None,
         close_token_id=int(close_tok) if close_tok else None,
+        open_seq=open_seq,
+        close_seq=close_seq,
         starts_open=os.environ.get("VLLM_CAST_V3_STARTS_OPEN", "0") in ("1", "true", "True"),
     )
     registry = ControlVectorRegistry(

@@ -47,6 +47,9 @@ from .state import (
 )
 
 
+_MAX_STATIC_PROJ_PASSES = K_CVEC_MAX_STACK + 1  # 0..2 user stack + pass 3 built-in embedded auto_refusal
+
+
 def _c_llround_tensor(x: torch.Tensor) -> torch.Tensor:
     """Branchless C99 `std::llround` (half-away-from-zero) in pure tensor ops."""
     return torch.where(x >= 0.0, torch.floor(x + 0.5), -torch.floor(-x + 0.5)).to(torch.int64)
@@ -80,13 +83,13 @@ class StaticBatchBuffers:
         self.row_cast_on = torch.zeros((self.max_tokens,), dtype=torch.int32, device=self.device)
         self.row_spec_pos = torch.zeros((self.max_tokens,), dtype=torch.int32, device=self.device)
         self.row_proj_slot = torch.zeros(
-            (self.max_tokens, K_CVEC_MAX_STACK), dtype=torch.long, device=self.device
+            (self.max_tokens, _MAX_STATIC_PROJ_PASSES), dtype=torch.long, device=self.device
         )
         self.row_proj_card = torch.zeros(
-            (self.max_tokens, K_CVEC_MAX_STACK), dtype=torch.long, device=self.device
+            (self.max_tokens, _MAX_STATIC_PROJ_PASSES), dtype=torch.long, device=self.device
         )
         self.row_proj_cph = torch.zeros(
-            (self.max_tokens, K_CVEC_MAX_STACK), dtype=torch.int32, device=self.device
+            (self.max_tokens, _MAX_STATIC_PROJ_PASSES), dtype=torch.int32, device=self.device
         )
 
         # --- Fixed-address per-sequence persistent state (+1 dummy sink index!) ---
@@ -123,6 +126,8 @@ class StaticBatchBuffers:
         # Packed weight banks (populated by `sync_weight_banks()`)
         self._bank_version: int = -1
         self._proj_name_to_bank_idx: dict[str, int] = {}
+        self._emb_ref_bank_idx: int = 0
+        self._emb_ref_slot_id: int = -1
         self.cast_slot_name: str | None = None
         self.cast_enabled: bool = False
         self.cast_router_layer: int = -1
@@ -187,13 +192,13 @@ class StaticBatchBuffers:
         self.row_cast_on = torch.zeros((new_cap,), dtype=torch.int32, device=self.device)
         self.row_spec_pos = torch.zeros((new_cap,), dtype=torch.int32, device=self.device)
         self.row_proj_slot = torch.zeros(
-            (new_cap, K_CVEC_MAX_STACK), dtype=torch.long, device=self.device
+            (new_cap, _MAX_STATIC_PROJ_PASSES), dtype=torch.long, device=self.device
         )
         self.row_proj_card = torch.zeros(
-            (new_cap, K_CVEC_MAX_STACK), dtype=torch.long, device=self.device
+            (new_cap, _MAX_STATIC_PROJ_PASSES), dtype=torch.long, device=self.device
         )
         self.row_proj_cph = torch.zeros(
-            (new_cap, K_CVEC_MAX_STACK), dtype=torch.int32, device=self.device
+            (new_cap, _MAX_STATIC_PROJ_PASSES), dtype=torch.int32, device=self.device
         )
         self.tok_route = torch.full((new_cap,), -1, dtype=torch.int32, device=self.device)
         self.pid_preview_scores = torch.full(
@@ -352,10 +357,16 @@ class StaticBatchBuffers:
         # Pre-allocate fixed-address bank of capacity `max_proj_slots` whenever dims are known
         # so live hot-uploads via `POST /admin/control-vectors` update device buffers in-place
         # without changing GPU addresses after CUDA Graph capture!
-        proj_entries = [
-            e for e in reg._slots.values() if e.cv.mode in (CvecMode.PROJECT, CvecMode.ADD)
+        proj_items: list[tuple[str | None, int, ControlVector]] = [
+            (e.name, e.slot_id, e.cv)
+            for e in reg._slots.values()
+            if e.cv.mode in (CvecMode.PROJECT, CvecMode.ADD)
         ]
-        S = len(proj_entries)
+        self._emb_ref_bank_idx = 0
+        self._emb_ref_slot_id = -1
+        if cast_entry is not None and cast_entry.cv.embedded_auto_refusal is not None:
+            proj_items.append((None, cast_entry.slot_id, cast_entry.cv.embedded_auto_refusal))
+        S = len(proj_items)
         self._proj_name_to_bank_idx.clear()
         cap_S = max(self.max_proj_slots, S)
         if cap_S > self.max_proj_slots:
@@ -416,9 +427,12 @@ class StaticBatchBuffers:
             self.proj_cond_w = cond_w
             self.proj_cond_mu = cond_mu
 
-        for idx, entry in enumerate(proj_entries, start=1):
-            self._proj_name_to_bank_idx[entry.name] = idx
-            cv: ControlVector = entry.cv
+        for idx, (slot_name, slot_id, cv) in enumerate(proj_items, start=1):
+            if slot_name is not None:
+                self._proj_name_to_bank_idx[slot_name] = idx
+            else:
+                self._emb_ref_bank_idx = idx
+                self._emb_ref_slot_id = slot_id
             n_l = min(L, cv.dir.shape[0])
             per_s = hc > 1 and cv.dir_streams == hc
             d_src = cv.dir[:n_l].to(device=dev, dtype=torch.float32)
@@ -465,6 +479,12 @@ class StaticBatchBuffers:
                 base = b_idx * stride
                 self.cond_active[base : base + ca.shape[0]].copy_(ca, non_blocking=True)
                 self.cond_score[base : base + cs.shape[0]].copy_(cs, non_blocking=True)
+        if self._emb_ref_bank_idx > 0 and self._emb_ref_slot_id in reg._cond_active:
+            ca = reg.cond_active(self._emb_ref_slot_id).to(self.device)
+            cs = reg.cond_score(self._emb_ref_slot_id).to(self.device)
+            base = self._emb_ref_bank_idx * stride
+            self.cond_active[base : base + ca.shape[0]].copy_(ca, non_blocking=True)
+            self.cond_score[base : base + cs.shape[0]].copy_(cs, non_blocking=True)
 
     def sync_state_to_registry(self, plan: BatchControlPlan | None = None) -> None:
         """Mirror latched route / OOD / cond_active / PID preview back into registry & plan."""
@@ -489,6 +509,12 @@ class StaticBatchBuffers:
                 base = b_idx * stride
                 ca_reg.copy_(self.cond_active[base : base + ca_reg.shape[0]].to(ca_reg.device))
                 cs_reg.copy_(self.cond_score[base : base + cs_reg.shape[0]].to(cs_reg.device))
+        if self._emb_ref_bank_idx > 0 and self._emb_ref_slot_id in reg._cond_active:
+            ca_reg = reg.cond_active(self._emb_ref_slot_id)
+            cs_reg = reg.cond_score(self._emb_ref_slot_id)
+            base = self._emb_ref_bank_idx * stride
+            ca_reg.copy_(self.cond_active[base : base + ca_reg.shape[0]].to(ca_reg.device))
+            cs_reg.copy_(self.cond_score[base : base + cs_reg.shape[0]].to(cs_reg.device))
 
     def prepare_step_static(
         self,
@@ -556,6 +582,21 @@ class StaticBatchBuffers:
                     self.row_proj_slot[r_dev, p_idx] = bank_idx
                     self.row_proj_card[r_dev, p_idx] = c_dev
                     self.row_proj_cph[r_dev, p_idx] = ph_dev
+
+        # Copy built-in single-file `.hats` embedded conditional auto_refusal into pass K_CVEC_MAX_STACK
+        if (
+            self.proj_enabled
+            and self._emb_ref_bank_idx > 0
+            and plan.embedded_refusal_slot is not None
+            and plan.embedded_refusal_rows is not None
+        ):
+            er_idx, er_cards, er_cph = plan.embedded_refusal_rows
+            r_dev = er_idx.to(device=self.device, dtype=torch.long, non_blocking=True)
+            c_dev = er_cards.to(device=self.device, dtype=torch.long, non_blocking=True)
+            ph_dev = er_cph.to(device=self.device, dtype=torch.int32, non_blocking=True)
+            self.row_proj_slot[r_dev, K_CVEC_MAX_STACK] = self._emb_ref_bank_idx
+            self.row_proj_card[r_dev, K_CVEC_MAX_STACK] = c_dev
+            self.row_proj_cph[r_dev, K_CVEC_MAX_STACK] = ph_dev
 
 
 # ---------------------------------------------------------------------------
@@ -643,7 +684,7 @@ def _static_hc_project_layer(
     card_stride = buf.max_seq_slots + 1
 
     h_cur = h_view
-    for p in range(K_CVEC_MAX_STACK):
+    for p in range(_MAX_STATIC_PROJ_PASSES):
         slots = buf.row_proj_slot[:T, p]  # [T] long (0 = inactive)
         cards = buf.row_proj_card[:T, p]  # [T] long
         cph = buf.row_proj_cph[:T, p]  # [T] int32

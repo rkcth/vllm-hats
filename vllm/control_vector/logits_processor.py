@@ -31,7 +31,7 @@ import numpy as np
 import torch
 
 from .loader import CastThinkExitConfig
-from .state import ControlVectorRegistry
+from .state import ControlVectorRegistry, ReasoningConfig
 
 
 # ---------------------------------------------------------------------------
@@ -142,6 +142,168 @@ def cast_think_exit_apply_logit(
         return False
     row_logits[loc] = cur + float(np.float32(boost))
     return True
+
+
+def cast_think_exit_force_token(
+    row_logits: torch.Tensor,
+    target_tok: int,
+    *,
+    vocab_off: int = 0,
+) -> bool:
+    """Grammar-safe deterministic token force matching Radiance `core/cvec.h` (`dd18eef6`).
+
+    Masks all other logits to `-inf` ONLY when `target_tok` is within the local vocab
+    slice AND its current logit is finite (never overrides `-inf` grammar constraints!).
+    """
+    n_vocab_local = int(row_logits.shape[-1])
+    if n_vocab_local <= 0 or target_tok < vocab_off or target_tok >= vocab_off + n_vocab_local:
+        return False
+    loc = int(target_tok - vocab_off)
+    cur = row_logits[loc]
+    if not bool(torch.isfinite(cur).item()):
+        return False
+    keep = cur.clone()
+    row_logits.fill_(float("-inf"))
+    row_logits[loc] = keep
+    return True
+
+
+def cast_think_exit_step(
+    row_logits: torch.Tensor,
+    cfg: CastThinkExitConfig,
+    reasoning: ReasoningConfig | None,
+    *,
+    in_think: bool,
+    t_think: int,
+    close_matched: int = 0,
+    force_pos: int = 0,
+    pid_u: float = 0.0,
+    pid_u_max: float = 1.0,
+    t_generated: int = -1,
+    req_max_tokens: int = 0,
+    vocab_off: int = 0,
+) -> tuple[bool, bool, int]:
+    """Single- and multi-token BPE Stage-2 `</think>` step (`core/cvec.h:622-699`, `dd18eef6`).
+
+    Returns `(modified, full_force, target_pos)`:
+    - Single-token (`len(close_seq) == 1`): applies exact `cast_think_exit_boost` +
+      grammar-safe additive logit boost (100% parity with `1ea54785`).
+    - Multi-token (`len(close_seq) > 1`):
+      - If `force_pos > 0`: deterministically forces `close_seq[force_pos]` to complete
+        the in-flight `</think>` sequence cleanly.
+      - If `force_pos == 0` and full-force reached (`boost >= bias_max - 1e-5`):
+        deterministically forces `close_seq[step_pos]` (`step_pos = close_matched` if
+        in range else `0`) and signals `full_force=True` so commit latches `force_pos`.
+      - If `force_pos == 0` and soft ramp (`0 < boost < bias_max`):
+        ONLY nudges `close_seq[0]` when `close_matched == 0` — NEVER forces, NEVER
+        latches `force_pos`, and NEVER hijacks an already-started `</` HTML tag prefix
+        like `</div>` or `</code>`!
+    """
+    close_seq = cfg.resolved_close_seq()
+    if not close_seq and reasoning is not None:
+        close_seq = reasoning.effective_close_seq()
+    clen = len(close_seq)
+    if clen == 0 or not in_think:
+        return False, False, -1
+
+    # Single-token fast path (exact 1ea54785 behavior)
+    if clen == 1:
+        boost = cast_think_exit_boost(
+            cfg,
+            in_think=in_think,
+            t_think=t_think,
+            pid_u=pid_u,
+            pid_u_max=pid_u_max,
+            t_generated=t_generated,
+            req_max_tokens=req_max_tokens,
+        )
+        if boost <= 0.0:
+            return False, False, -1
+        ok = cast_think_exit_apply_logit(row_logits, close_seq[0], boost, vocab_off=vocab_off)
+        return ok, False, 0 if ok else -1
+
+    # Multi-token BPE path:
+    # 1. Continue in-flight deterministic force-close sequence
+    if force_pos > 0:
+        if not cfg.enabled or force_pos >= clen:
+            return False, False, -1
+        ok = cast_think_exit_force_token(row_logits, close_seq[force_pos], vocab_off=vocab_off)
+        return ok, ok, force_pos if ok else -1
+
+    # 2. Compute Stage-2 ramp boost
+    boost = cast_think_exit_boost(
+        cfg,
+        in_think=in_think,
+        t_think=t_think,
+        pid_u=pid_u,
+        pid_u_max=pid_u_max,
+        t_generated=t_generated,
+        req_max_tokens=req_max_tokens,
+    )
+    if boost <= 0.0:
+        return False, False, -1
+
+    bias_max_f = float(np.float32(cfg.bias_max))
+    is_full_force = (bias_max_f <= 0.0) or (boost >= bias_max_f - 1e-5)
+    if is_full_force:
+        step_pos = close_matched if (0 <= close_matched < clen) else 0
+        ok = cast_think_exit_force_token(row_logits, close_seq[step_pos], vocab_off=vocab_off)
+        return ok, ok, step_pos if ok else -1
+
+    # 3. Soft ramp: NEVER hijack an already-started `</` prefix (e.g. `</div>`, `</code>`)
+    #    and NEVER latch `force_pos` during soft ramp!
+    if close_matched > 0:
+        return False, False, -1
+    ok = cast_think_exit_apply_logit(row_logits, close_seq[0], boost, vocab_off=vocab_off)
+    return ok, False, -1
+
+
+def cast_think_exit_advance_force_pos(
+    force_pos: int,
+    close_seq: tuple[int, ...],
+    reasoning: ReasoningConfig | None,
+    committed_tokens: Sequence[int],
+    *,
+    row_full_force: bool = False,
+    target_pos: int = -1,
+    think_done: bool = False,
+) -> int:
+    """Advance or reset multi-token deterministic `think_exit_force_pos` on committed tokens.
+
+    1-to-1 port of Radiance `cast_think_exit_advance_force_pos` (`core/cvec.h:701-735`).
+    """
+    clen = len(close_seq)
+    if think_done or clen <= 1:
+        return 0
+
+    def _matches(pos: int, tok: int) -> bool:
+        if pos < 0 or pos >= clen:
+            return False
+        if tok == close_seq[pos]:
+            return True
+        if reasoning is not None and reasoning.effective_close_seq() == close_seq:
+            return reasoning.matches_close_pos(pos, tok)
+        return False
+
+    fp = max(0, int(force_pos))
+    first_tok = True
+    for raw_tok in committed_tokens:
+        tok = int(raw_tok)
+        if fp > 0:
+            if fp < clen and _matches(fp, tok):
+                fp += 1
+                if fp >= clen:
+                    fp = 0
+            else:
+                fp = 0
+        elif first_tok and row_full_force:
+            start_pos = target_pos if (0 <= target_pos < clen) else 0
+            if _matches(start_pos, tok):
+                fp = start_pos + 1 if (start_pos + 1) < clen else 0
+            else:
+                fp = 0
+        first_tok = False
+    return fp
 
 
 # ---------------------------------------------------------------------------
@@ -257,26 +419,140 @@ class ThinkExitLogitsProcessor:
                 return found
         return self.config
 
-    def resolve_close_token_id(self, req_id: str | None = None) -> int:
+    def resolve_close_seq(self, req_id: str | None = None) -> tuple[int, ...]:
+        """Resolve effective single- or multi-token `</think>` close sequence for `req_id`."""
         if self._override_close_token_id is not None and self._override_close_token_id >= 0:
-            return int(self._override_close_token_id)
+            return (int(self._override_close_token_id),)
         if isinstance(self.config, CastThinkExitConfig):
             eff_cfg = self.resolve_cast_config(req_id)
-            if eff_cfg.think_close_token >= 0:
-                return int(eff_cfg.think_close_token)
-            if self.config.think_close_token >= 0:
-                return int(self.config.think_close_token)
+            if eff_cfg.resolved_close_seq():
+                return eff_cfg.resolved_close_seq()
         else:
             if self.config.think_close_token_id >= 0:
-                return int(self.config.think_close_token_id)
+                return (int(self.config.think_close_token_id),)
         if self.registry is not None:
             if req_id:
                 st = self.registry.get_request(req_id)
-                if st is not None and st.reasoning.close_token_id is not None:
-                    return int(st.reasoning.close_token_id)
-            if self.registry.default_reasoning.close_token_id is not None:
-                return int(self.registry.default_reasoning.close_token_id)
-        return -1
+                if st is not None and st.reasoning.has_close_seq():
+                    return st.reasoning.effective_close_seq()
+            if self.registry.default_reasoning.has_close_seq():
+                return self.registry.default_reasoning.effective_close_seq()
+        return ()
+
+    def resolve_close_token_id(self, req_id: str | None = None) -> int:
+        seq = self.resolve_close_seq(req_id)
+        return int(seq[0]) if len(seq) == 1 else -1
+
+    def _apply_cast_row(
+        self,
+        row_logits: torch.Tensor,
+        req_id: str | None,
+        *,
+        output_tokens: list[int] | None = None,
+        req_max_tokens_override: int | None = None,
+        vocab_off: int = 0,
+    ) -> bool:
+        """Apply single- or multi-token Stage-2 `</think>` step for a `CastThinkExitConfig` row."""
+        assert isinstance(self.config, CastThinkExitConfig)
+        eff_cfg = self.resolve_cast_config(req_id)
+        if not eff_cfg.enabled:
+            return False
+        st = self.registry.get_request(req_id) if (self.registry is not None and req_id) else None
+        reasoning = (
+            st.reasoning
+            if st is not None
+            else (self.registry.default_reasoning if self.registry is not None else None)
+        )
+
+        # Honor explicit override close token if provided on processor
+        step_cfg = eff_cfg
+        if self._override_close_token_id is not None and self._override_close_token_id >= 0:
+            step_cfg = CastThinkExitConfig(
+                enabled=eff_cfg.enabled,
+                think_open_token=eff_cfg.think_open_token,
+                think_close_token=int(self._override_close_token_id),
+                think_open_seq=eff_cfg.think_open_seq,
+                think_close_seq=(int(self._override_close_token_id),),
+                min_think_tokens=eff_cfg.min_think_tokens,
+                pid_gate_index=eff_cfg.pid_gate_index,
+                pid_threshold=eff_cfg.pid_threshold,
+                pid_full=eff_cfg.pid_full,
+                max_think_tokens=eff_cfg.max_think_tokens,
+                reserve_output_tokens=eff_cfg.reserve_output_tokens,
+                ramp_tokens=eff_cfg.ramp_tokens,
+                bias_start=eff_cfg.bias_start,
+                bias_max=eff_cfg.bias_max,
+            )
+
+        if st is not None:
+            st.last_think_exit_full_force = False
+            st.last_think_exit_target_pos = -1
+            if not st.in_think or st.think_done:
+                return False
+            if not st.spec.use_cast or st.spec.cast_slot_name is None:
+                return False
+            t_think = st.think_body_tokens
+            t_gen = len(output_tokens) if output_tokens is not None else len(st.output_token_ids)
+            req_max = (
+                int(req_max_tokens_override)
+                if req_max_tokens_override is not None
+                else int(st.req_max_tokens)
+            )
+            pid_u = 0.0
+            pid_u_max = 1.0
+            if eff_cfg.pid_gate_index >= 0 and self.registry is not None:
+                cast_name = st.spec.cast_slot_name
+                entry = self.registry.get(cast_name)
+                if entry is not None and entry.cv.cast is not None:
+                    gates = entry.cv.cast.gates
+                    if 0 <= eff_cfg.pid_gate_index < len(gates):
+                        pid_u_max = float(gates[eff_cfg.pid_gate_index].u_max)
+                if cast_name in self.registry._cast_pid_last_u:
+                    lu = self.registry._cast_pid_last_u[cast_name]
+                    if 0 <= st.card < lu.shape[0] and 0 <= eff_cfg.pid_gate_index < lu.shape[1]:
+                        pid_u = float(lu[st.card, eff_cfg.pid_gate_index].item())
+                if pid_u == 0.0 and st.last_pid_u is not None and st.last_pid_u.numel() > 0:
+                    if 0 <= eff_cfg.pid_gate_index < st.last_pid_u.shape[-1]:
+                        pid_u = float(st.last_pid_u[-1, eff_cfg.pid_gate_index].item())
+            modified, full_force, target_pos = cast_think_exit_step(
+                row_logits,
+                step_cfg,
+                reasoning,
+                in_think=True,
+                t_think=t_think,
+                close_matched=st.close_matched,
+                force_pos=st.think_exit_force_pos,
+                pid_u=pid_u,
+                pid_u_max=pid_u_max,
+                t_generated=t_gen,
+                req_max_tokens=req_max,
+                vocab_off=vocab_off,
+            )
+            if full_force:
+                st.last_think_exit_full_force = True
+                st.last_think_exit_target_pos = target_pos
+            return modified
+
+        if output_tokens is None:
+            return False
+        close_seq = self.resolve_close_seq(req_id)
+        if len(close_seq) == 1 and close_seq[0] in output_tokens:
+            return False
+        modified, _, _ = cast_think_exit_step(
+            row_logits,
+            step_cfg,
+            reasoning,
+            in_think=True,
+            t_think=len(output_tokens),
+            close_matched=0,
+            force_pos=0,
+            pid_u=0.0,
+            pid_u_max=1.0,
+            t_generated=len(output_tokens),
+            req_max_tokens=int(req_max_tokens_override or 0),
+            vocab_off=vocab_off,
+        )
+        return modified
 
     def _compute_boost_cast(
         self,
@@ -445,11 +721,15 @@ class ThinkExitLogitsProcessor:
         if not self.enabled or logits.ndim < 2:
             return logits
         n = min(int(logits.shape[0]), len(req_ids))
+        is_cast_cfg = isinstance(self.config, CastThinkExitConfig)
         for i in range(n):
             rid = str(req_ids[i])
-            boost, hard_force = self._compute_boost_for_req(rid)
-            if boost > 0.0 or hard_force:
-                self._apply_to_row(logits[i], boost, hard_force, req_id=rid, vocab_off=vocab_off)
+            if is_cast_cfg:
+                self._apply_cast_row(logits[i], rid, vocab_off=vocab_off)
+            else:
+                boost, hard_force = self._compute_boost_for_req(rid)
+                if boost > 0.0 or hard_force:
+                    self._apply_to_row(logits[i], boost, hard_force, req_id=rid, vocab_off=vocab_off)
         return logits
 
     # ---- Callable LogitsProcessor interface (2-arg or 3-arg) ----
@@ -464,6 +744,10 @@ class ThinkExitLogitsProcessor:
 
         if not self.enabled:
             return logits
+        if isinstance(self.config, CastThinkExitConfig):
+            out = logits.clone()
+            modified = self._apply_cast_row(out, self.req_id, output_tokens=list(output_ids))
+            return out if modified else logits
         boost, hard_force = self._compute_boost_for_req(self.req_id, list(output_ids))
         if boost <= 0.0 and not hard_force:
             return logits
@@ -494,11 +778,15 @@ class ThinkExitLogitsProcessor:
         if not self.enabled:
             return logits
         slot_ids = ctx.expanded_idx_mapping.detach().cpu().tolist()
+        is_cast_cfg = isinstance(self.config, CastThinkExitConfig)
         for row_i, slot_idx in enumerate(slot_ids):
             if not self._slot_enabled.get(int(slot_idx), False):
                 continue
             rid = self._slot_to_req_id.get(int(slot_idx))
-            boost, hard_force = self._compute_boost_for_req(rid)
-            if boost > 0.0 or hard_force:
-                self._apply_to_row(logits[row_i], boost, hard_force, req_id=rid)
+            if is_cast_cfg:
+                self._apply_cast_row(logits[row_i], rid)
+            else:
+                boost, hard_force = self._compute_boost_for_req(rid)
+                if boost > 0.0 or hard_force:
+                    self._apply_to_row(logits[row_i], boost, hard_force, req_id=rid)
         return logits

@@ -21,6 +21,7 @@ import numpy as np
 import torch
 
 from .gguf_reader import GGML_TYPE_F16, GGML_TYPE_F32, GgufFile
+from .hats_reader import HatsFile, is_hats_bytes, is_hats_file
 
 K_CVEC_UPLOAD_MAX_BYTES = 32 << 20
 K_CVEC_MAX_STRENGTH = 16.0
@@ -31,6 +32,7 @@ K_CAST_MAX_ROUTES = 16
 K_CAST_MAX_EXPERTS = 16
 K_CAST_MAX_TOKEN_GATES = 4
 K_CAST_MAX_OOD_RANK = 128
+K_CAST_THINK_MAX_SEQ = 8
 
 INJECT_ADDITIVE = 0
 INJECT_NORM_PRESERVING = 1
@@ -142,7 +144,10 @@ class CastThinkExitConfig:
     """
 
     enabled: bool = False
+    think_open_token: int = -1
     think_close_token: int = -1
+    think_open_seq: tuple[int, ...] = ()
+    think_close_seq: tuple[int, ...] = ()
     min_think_tokens: int = 2048
     pid_gate_index: int = 0
     pid_threshold: float = 0.15
@@ -153,7 +158,53 @@ class CastThinkExitConfig:
     bias_start: float = 2.0
     bias_max: float = 15.0
 
+    def resolved_open_seq(self) -> tuple[int, ...]:
+        if self.think_open_seq:
+            return self.think_open_seq
+        if self.think_open_token >= 0:
+            return (int(self.think_open_token),)
+        return ()
+
+    def resolved_close_seq(self) -> tuple[int, ...]:
+        if self.think_close_seq:
+            return self.think_close_seq
+        if self.think_close_token >= 0:
+            return (int(self.think_close_token),)
+        return ()
+
+    @property
+    def has_open_seq(self) -> bool:
+        return bool(self.think_open_seq) or self.think_open_token >= 0
+
+    @property
+    def has_close_seq(self) -> bool:
+        return bool(self.think_close_seq) or self.think_close_token >= 0
+
     def sanitize(self) -> "CastThinkExitConfig":
+        if self.think_open_seq:
+            self.think_open_seq = tuple(int(x) for x in self.think_open_seq[:K_CAST_THINK_MAX_SEQ])
+            if len(self.think_open_seq) == 1:
+                self.think_open_token = self.think_open_seq[0]
+            else:
+                self.think_open_token = -1
+        elif self.think_open_token >= 0:
+            self.think_open_seq = (int(self.think_open_token),)
+        else:
+            self.think_open_token = -1
+            self.think_open_seq = ()
+
+        if self.think_close_seq:
+            self.think_close_seq = tuple(int(x) for x in self.think_close_seq[:K_CAST_THINK_MAX_SEQ])
+            if len(self.think_close_seq) == 1:
+                self.think_close_token = self.think_close_seq[0]
+            else:
+                self.think_close_token = -1
+        elif self.think_close_token >= 0:
+            self.think_close_seq = (int(self.think_close_token),)
+        else:
+            self.think_close_token = -1
+            self.think_close_seq = ()
+
         if self.min_think_tokens < 0:
             self.min_think_tokens = 0
         if self.pid_gate_index < -1 or self.pid_gate_index >= K_CAST_MAX_TOKEN_GATES:
@@ -220,6 +271,10 @@ class CastBundle:
     ood_raw_rank: int = 0
     ood_max_dist: float = 0.0
     ood_basis: torch.Tensor | None = None  # [ood_raw_rank, D] fp32
+    ood_whiten: torch.Tensor | None = None  # [router_w_dim] fp32 (> 0)
+    ood_whiten_mode: str = "none"
+    ttc_route_n: tuple[int, ...] | None = None
+    ttc_route_mode: tuple[str, ...] | None = None
 
     # CAST v3+ Commit-Only Leaky-PID token gates (K <= 4)
     post_tool_token: int = -1
@@ -277,6 +332,8 @@ class CastBundle:
             self.target_proj = self.target_proj.to(device=dev, dtype=torch.float32)
         if self.ood_basis is not None:
             self.ood_basis = self.ood_basis.to(device=dev, dtype=torch.float32)
+        if self.ood_whiten is not None:
+            self.ood_whiten = self.ood_whiten.to(device=dev, dtype=torch.float32)
         if self.gate_w is not None:
             self.gate_w = self.gate_w.to(device=dev, dtype=torch.float32)
         return self
@@ -322,6 +379,8 @@ class ControlVector:
 
     # For mode == CAST:
     cast: CastBundle | None = None
+    # Optional built-in conditional auto-refusal projection embedded in the same .hats file:
+    embedded_auto_refusal: "ControlVector | None" = None
 
     salt: int = 0
 
@@ -361,6 +420,8 @@ class ControlVector:
             self.condition_mu = self.condition_mu.to(device=dev, dtype=torch.float32)
         if self.cast is not None:
             self.cast.to(dev)
+        if self.embedded_auto_refusal is not None:
+            self.embedded_auto_refusal.to(dev)
         return self
 
 
@@ -499,6 +560,8 @@ def _compute_salt(cv: ControlVector) -> int:
             h = _fnv1a_bytes(c.ood_basis.cpu().numpy().tobytes(), h)
         if c.gate_w is not None:
             h = _fnv1a_bytes(c.gate_w.cpu().numpy().tobytes(), h)
+        if cv.embedded_auto_refusal is not None:
+            h = _fnv1a_bytes(f"emb_ref:{cv.embedded_auto_refusal.salt}".encode("utf-8"), h)
         return h | 1
 
     h = _fnv1a_bytes(cv.dir.cpu().numpy().tobytes(), h)
@@ -547,32 +610,42 @@ def load_control_vector(
     device: torch.device | str = "cpu",
     label: str | None = None,
 ) -> ControlVector:
-    """Load and validate a Radiance `.control-vector.gguf` + `.json` sidecar.
+    """Load and validate a single-file `.hats` v1.0 bundle OR legacy `.control-vector.gguf` + `.json` sidecar.
 
-    Zero conversion needed: reads the exact same `.gguf` + `.json` files shipped
-    for Radiance (`mode`: `"project"`, `"add"`, or `"cast"` v1/v2/v3+).
+    Zero conversion needed: automatically detects `.hats` v1.0 magic (`HATS\\x00\\x00\\x00\\x01`)
+    and falls back to legacy `.gguf` + `.json` files (`mode`: `"project"`, `"add"`, or `"cast"`).
 
     If `n_embd`, `n_model_layers`, or `n_hc` are omitted, they are inferred
-    automatically from the GGUF tensors and JSON sidecar.
+    automatically from the bundle tensors and JSON manifest.
     """
     if gguf_path is None and gguf_bytes is None:
         raise ValueError("Either gguf_path or gguf_bytes must be provided")
 
+    gf: GgufFile | HatsFile
+    embedded_manifest: dict[str, Any] | None = None
     if gguf_bytes is not None:
         lbl = label or (str(gguf_path) if gguf_path else "<memory>")
-        gf = GgufFile.from_bytes(gguf_bytes, label=lbl)
+        if is_hats_bytes(gguf_bytes):
+            gf = HatsFile.from_bytes(gguf_bytes, label=lbl)
+            embedded_manifest = gf.manifest
+        else:
+            gf = GgufFile.from_bytes(gguf_bytes, label=lbl)
     else:
         assert gguf_path is not None
         lbl = label or str(gguf_path)
-        gf = GgufFile.open(gguf_path)
+        if is_hats_file(gguf_path):
+            gf = HatsFile.open(gguf_path)
+            embedded_manifest = gf.manifest
+        else:
+            gf = GgufFile.open(gguf_path)
 
-    # Load JSON sidecar (explicit dict/path, or auto-discovered `<stem>.json`).
-    pj: dict[str, Any] = {}
+    # Load JSON manifest/sidecar: embedded .hats manifest first, with optional caller override.
+    pj: dict[str, Any] = dict(embedded_manifest) if embedded_manifest is not None else {}
     if isinstance(sidecar_json, dict):
-        pj = sidecar_json
+        pj.update(sidecar_json)
     elif isinstance(sidecar_json, (str, Path)):
-        pj = json.loads(Path(sidecar_json).read_text(encoding="utf-8"))
-    elif gguf_path is not None:
+        pj.update(json.loads(Path(sidecar_json).read_text(encoding="utf-8")))
+    elif embedded_manifest is None and gguf_path is not None:
         auto_json = _sidecar_json_path(gguf_path)
         if auto_json.is_file():
             pj = json.loads(auto_json.read_text(encoding="utf-8"))
@@ -633,7 +706,7 @@ def load_control_vector(
 
 def _load_cast(
     *,
-    gf: GgufFile,
+    gf: GgufFile | HatsFile,
     pj: dict[str, Any],
     lbl: str,
     n_embd: int | None,
@@ -748,10 +821,11 @@ def _load_cast(
     if np.any((rmap_np < -1) | (rmap_np >= E)):
         raise ValueError(f"control vector {lbl}: cast.route_map expert index out of range")
 
-    # Scan direction.<l>, target_proj.<l>, gate.dir.<l>
+    # Scan direction.<l>, target_proj.<l>, gate.dir.<l>, and optional embedded refusal.dir.<l>
     dir_layers: dict[int, Any] = {}
     tp_layers: dict[int, Any] = {}
     gd_layers: dict[int, Any] = {}
+    ref_dir_layers: dict[int, Any] = {}
     token_gates_json = cj.get("token_gates", [])
     if not isinstance(token_gates_json, list) or len(token_gates_json) > K_CAST_MAX_TOKEN_GATES:
         raise ValueError(
@@ -762,7 +836,24 @@ def _load_cast(
     cast_w = 0
     max_seen_layer = rl
     for t in gf.tensor_list:
-        if t.name in ("router.mu", "router.w", "router.ood_basis", "gate.w", "gate.b"):
+        if t.name in (
+            "router.mu",
+            "router.w",
+            "router.ood_basis",
+            "router.ood_whiten",
+            "router.ood_inv_std",
+            "gate.w",
+            "gate.b",
+            "refusal.condition.w",
+            "refusal.condition.mu",
+        ):
+            continue
+        if t.name.startswith("refusal.dir."):
+            layer = int(t.name[12:])
+            if t.ggml_type != GGML_TYPE_F32:
+                raise ValueError(f"control vector {lbl}: {t.name} must be F32")
+            ref_dir_layers[layer] = t
+            max_seen_layer = max(max_seen_layer, layer)
             continue
         if t.name.startswith("target_proj."):
             layer = int(t.name[12:])
@@ -873,6 +964,65 @@ def _load_cast(
             ood_raw_rank = parsed_ood_rank
             ood_pad_rank = cast_ood_rank_to_bucket(ood_raw_rank)
             ood_basis_t = gf.read_torch_f32(t_ood).reshape(ood_raw_rank, router_w_dim)
+
+    # Optional diagonal OOD whitening (`router.ood_whiten` / `router.ood_inv_std`)
+    t_ood_wh = gf.tensor("router.ood_whiten") or gf.tensor("router.ood_inv_std")
+    ood_whiten_t: torch.Tensor | None = None
+    ood_whiten_mode = str(cj.get("ood_whiten_mode", "diag_inv_std" if t_ood_wh is not None else "none"))
+    if t_ood_wh is not None:
+        if t_ood_wh.ggml_type != GGML_TYPE_F32:
+            raise ValueError(f"control vector {lbl}: {t_ood_wh.name} must be F32")
+        wh_ok = (t_ood_wh.n_dims == 1 and t_ood_wh.ne[0] == router_w_dim) or (
+            router_full_stream and t_ood_wh.n_dims == 2 and t_ood_wh.ne == (D, hc_max)
+        )
+        if not wh_ok:
+            raise ValueError(
+                f"control vector {lbl}: {t_ood_wh.name} shape {list(t_ood_wh.ne)} incompatible with router_w={router_w_dim}"
+            )
+        wh_np = gf.read_numpy_f32(t_ood_wh).reshape(router_w_dim)
+        if not np.all(np.isfinite(wh_np)) or np.any(wh_np <= 0.0):
+            raise ValueError(f"control vector {lbl}: {t_ood_wh.name} must be strictly finite and > 0")
+        ood_whiten_t = torch.from_numpy(wh_np)
+
+    raw_ttc_rn = cj.get("ttc_route_n")
+    ttc_route_n_tuple: tuple[int, ...] | None = None
+    if isinstance(raw_ttc_rn, list) and len(raw_ttc_rn) == R:
+        ttc_route_n_tuple = tuple(int(x) for x in raw_ttc_rn)
+
+    raw_ttc_rm = cj.get("ttc_route_mode")
+    ttc_route_mode_tuple: tuple[str, ...] | None = None
+    if raw_ttc_rm is not None:
+        if not isinstance(raw_ttc_rm, list) or len(raw_ttc_rm) != R:
+            raise ValueError(f"control vector {lbl}: cast.ttc_route_mode must be a list of length {R}")
+        _valid_rm = {
+            "": "auto",
+            "auto": "auto",
+            "off": "off",
+            "math": "math",
+            "general": "general",
+            "patch": "patch",
+            "pick_patch": "patch",
+            "pick-patch": "patch",
+            "refine": "refine",
+            "synthesize": "refine",
+            "synth": "refine",
+        }
+        parsed_rm: list[str] = []
+        for idx_m, entry_m in enumerate(raw_ttc_rm):
+            if entry_m is None:
+                parsed_rm.append("auto")
+                continue
+            if not isinstance(entry_m, str):
+                raise ValueError(
+                    f"control vector {lbl}: cast.ttc_route_mode[{idx_m}] must be a string"
+                )
+            key_m = entry_m.strip().lower()
+            if key_m not in _valid_rm:
+                raise ValueError(
+                    f"control vector {lbl}: cast.ttc_route_mode[{idx_m}] invalid mode {entry_m!r}"
+                )
+            parsed_rm.append(_valid_rm[key_m])
+        ttc_route_mode_tuple = tuple(parsed_rm)
 
     # Token gates
     has_gate_dirs = len(gd_layers) > 0
@@ -1039,7 +1189,10 @@ def _load_cast(
             raise ValueError(f"control vector {lbl}: {pfx} must be a JSON object")
         cfg = CastThinkExitConfig(
             enabled=base_cfg.enabled,
+            think_open_token=base_cfg.think_open_token,
             think_close_token=base_cfg.think_close_token,
+            think_open_seq=base_cfg.think_open_seq,
+            think_close_seq=base_cfg.think_close_seq,
             min_think_tokens=base_cfg.min_think_tokens,
             pid_gate_index=base_cfg.pid_gate_index,
             pid_threshold=base_cfg.pid_threshold,
@@ -1067,6 +1220,35 @@ def _load_cast(
                 raise ValueError(f"control vector {lbl}: {pfx}.{k1} out of range")
             return int(raw)
 
+        def _read_te_opt_int(k1: str, k2: str | None, lo: int, hi: int) -> tuple[int | None, bool]:
+            raw = te_obj.get(k1)
+            if raw is None and k2 is not None:
+                raw = te_obj.get(k2)
+            if raw is None:
+                return None, False
+            if isinstance(raw, bool) or not isinstance(raw, int):
+                raise ValueError(f"control vector {lbl}: {pfx}.{k1} must be an integer")
+            if not (lo <= raw <= hi):
+                raise ValueError(f"control vector {lbl}: {pfx}.{k1} out of range")
+            return int(raw), True
+
+        def _read_te_seq(key: str) -> tuple[tuple[int, ...] | None, bool]:
+            if key not in te_obj or te_obj[key] is None:
+                return None, False
+            raw = te_obj[key]
+            if not isinstance(raw, list) or len(raw) > K_CAST_THINK_MAX_SEQ:
+                raise ValueError(
+                    f"control vector {lbl}: {pfx}.{key} must be a list of <= {K_CAST_THINK_MAX_SEQ} token IDs"
+                )
+            out_ids: list[int] = []
+            for item in raw:
+                if isinstance(item, bool) or not isinstance(item, int) or not (0 <= item <= 10_000_000):
+                    raise ValueError(
+                        f"control vector {lbl}: {pfx}.{key} entries must be non-negative integers"
+                    )
+                out_ids.append(int(item))
+            return tuple(out_ids), True
+
         def _read_te_flt(
             k1: str, k2: str | None, lo: float, hi: float, default: float
         ) -> tuple[float, bool]:
@@ -1082,9 +1264,32 @@ def _load_cast(
                 raise ValueError(f"control vector {lbl}: {pfx}.{k1} out of range")
             return val, True
 
-        cfg.think_close_token = _read_te_int(
-            "think_close_token", "think_close_token_id", -1, 10_000_000, cfg.think_close_token
+        # Radiance dd18eef6: setting think_open_token=-1 / think_close_token=-1 in an effort
+        # override MUST clear any inherited explicit token sequence so auto-resolution applies!
+        open_tok_val, open_tok_set = _read_te_opt_int(
+            "think_open_token", "think_open_token_id", -1, 10_000_000
         )
+        if open_tok_set and open_tok_val is not None:
+            cfg.think_open_token = open_tok_val
+            cfg.think_open_seq = (open_tok_val,) if open_tok_val >= 0 else ()
+
+        close_tok_val, close_tok_set = _read_te_opt_int(
+            "think_close_token", "think_close_token_id", -1, 10_000_000
+        )
+        if close_tok_set and close_tok_val is not None:
+            cfg.think_close_token = close_tok_val
+            cfg.think_close_seq = (close_tok_val,) if close_tok_val >= 0 else ()
+
+        open_seq_val, open_seq_set = _read_te_seq("think_open_tokens")
+        if open_seq_set and open_seq_val is not None:
+            cfg.think_open_seq = open_seq_val
+            cfg.think_open_token = open_seq_val[0] if len(open_seq_val) == 1 else -1
+
+        close_seq_val, close_seq_set = _read_te_seq("think_close_tokens")
+        if close_seq_set and close_seq_val is not None:
+            cfg.think_close_seq = close_seq_val
+            cfg.think_close_token = close_seq_val[0] if len(close_seq_val) == 1 else -1
+
         cfg.min_think_tokens = _read_te_int(
             "min_think_tokens", None, 0, 1_048_576, cfg.min_think_tokens
         )
@@ -1185,6 +1390,10 @@ def _load_cast(
         ood_raw_rank=ood_raw_rank,
         ood_max_dist=ood_tau if ood_pad_rank > 0 else 0.0,
         ood_basis=ood_basis_t,
+        ood_whiten=ood_whiten_t,
+        ood_whiten_mode=ood_whiten_mode,
+        ttc_route_n=ttc_route_n_tuple,
+        ttc_route_mode=ttc_route_mode_tuple,
         post_tool_token=int(cj.get("post_tool_token", -1)),
         gates=gates,
         gate_w=gate_w_t,
@@ -1196,6 +1405,84 @@ def _load_cast(
     norms = torch.zeros(n_layers, dtype=torch.float32)
     scales[first : last + 1] = 1.0
     norms[first : last + 1] = 1.0
+
+    # Optional built-in single-file conditional auto_refusal projection
+    embedded_ref_cv: ControlVector | None = None
+    auto_ref_cfg = pj.get("auto_refusal")
+    if isinstance(auto_ref_cfg, dict) and bool(auto_ref_cfg.get("enabled", False)):
+        ref_cond_layer = int(auto_ref_cfg.get("condition_layer", rl))
+        ref_tau = float(auto_ref_cfg.get("threshold", 0.20))
+        ref_inv = bool(auto_ref_cfg.get("invert", False))
+        ref_scale = float(auto_ref_cfg.get("scale", 1.0))
+        ref_first = int(auto_ref_cfg.get("first_layer", first))
+        ref_last = int(auto_ref_cfg.get("last_layer", last))
+        ref_has_mu = bool(auto_ref_cfg.get("has_mu", gf.tensor("refusal.condition.mu") is not None))
+        if ref_cond_layer < 1 or ref_cond_layer >= n_layers:
+            raise ValueError(
+                f"control vector {lbl}: auto_refusal.condition_layer={ref_cond_layer} outside 1..{n_layers - 1}"
+            )
+        if ref_first < 1 or ref_last < ref_first or ref_last >= n_layers:
+            raise ValueError(
+                f"control vector {lbl}: invalid auto_refusal layer range [{ref_first}, {ref_last}]"
+            )
+        t_rcw = gf.tensor("refusal.condition.w")
+        if t_rcw is None or t_rcw.ggml_type != GGML_TYPE_F32 or t_rcw.n_dims != 1 or t_rcw.ne[0] != D:
+            raise ValueError(
+                f"control vector {lbl}: auto_refusal requires F32 1D refusal.condition.w [{D}]"
+            )
+        raw_rcw = gf.read_numpy_f32(t_rcw).reshape(D)
+        raw_rcmu: np.ndarray | None = None
+        if ref_has_mu:
+            t_rcmu = gf.tensor("refusal.condition.mu")
+            if t_rcmu is None or t_rcmu.ggml_type != GGML_TYPE_F32 or t_rcmu.n_dims != 1 or t_rcmu.ne[0] != D:
+                raise ValueError(
+                    f"control vector {lbl}: auto_refusal.has_mu=true requires F32 1D refusal.condition.mu [{D}]"
+                )
+            raw_rcmu = gf.read_numpy_f32(t_rcmu).reshape(D)
+
+        ref_raw_dirs: dict[int, np.ndarray] = {}
+        ref_streams = 1
+        for rl_idx in range(ref_first, ref_last + 1):
+            rt = ref_dir_layers.get(rl_idx)
+            if rt is None:
+                raise ValueError(
+                    f"control vector {lbl}: auto_refusal missing refusal.dir.{rl_idx}"
+                )
+            rarr = gf.read_numpy_f32(rt).reshape(-1)
+            if rarr.size == D:
+                r_s = 1
+            elif hc_max > 1 and rarr.size == hc_max * D:
+                r_s = hc_max
+            else:
+                raise ValueError(
+                    f"control vector {lbl}: refusal.dir.{rl_idx} size {rarr.size} != {D}"
+                    + (f" or {hc_max * D}" if hc_max > 1 else "")
+                )
+            if rl_idx == ref_first:
+                ref_streams = r_s
+            elif r_s != ref_streams:
+                raise ValueError(f"control vector {lbl}: refusal.dir.{rl_idx} mixes stream widths")
+            ref_raw_dirs[rl_idx] = rarr
+
+        embedded_ref_cv = _build_project_or_add_cv(
+            raw_dirs=ref_raw_dirs,
+            raw_cw=raw_rcw,
+            raw_cmu=raw_rcmu,
+            mode=CvecMode.PROJECT,
+            n_embd=D,
+            n_layers=n_layers,
+            streams=ref_streams,
+            hc_max=hc_max,
+            first=ref_first,
+            last=ref_last,
+            scale=ref_scale,
+            cond_layer=ref_cond_layer,
+            cond_tau=ref_tau,
+            cond_inv=ref_inv,
+            lbl=f"{lbl}#auto_refusal",
+            model_hint=model_hint,
+            description="embedded auto_refusal",
+        )
 
     cv = ControlVector(
         mode=CvecMode.CAST,
@@ -1213,6 +1500,7 @@ def _load_cast(
         dir_streams=1,
         n_dirs=len(dir_layers),
         cast=bundle,
+        embedded_auto_refusal=embedded_ref_cv,
     )
     cv.salt = _compute_salt(cv)
     return cv.to(device)
@@ -1220,7 +1508,7 @@ def _load_cast(
 
 def _load_project_or_add(
     *,
-    gf: GgufFile,
+    gf: GgufFile | HatsFile,
     pj: dict[str, Any],
     lbl: str,
     mode: CvecMode,
