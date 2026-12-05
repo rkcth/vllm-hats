@@ -31,6 +31,7 @@ import torch
 
 logger = logging.getLogger(__name__)
 
+from .fence_guard import CastFenceState, CastFenceVocab, cast_build_fence_vocab
 from .hats_reader import is_hats_bytes
 from .loader import (
     K_CAST_MAX_SEQ_SLOTS,
@@ -327,6 +328,8 @@ class RequestState:
     reasoning: ReasoningConfig = field(default_factory=ReasoningConfig)
     req_max_tokens: int = 0
     reasoning_effort: str = ""
+    cast_suppress_steer: bool = False
+    cast_continued_text: str = ""
 
     # Cached reasoning phase state updated strictly on committed tokens:
     in_think: bool = False
@@ -334,6 +337,7 @@ class RequestState:
     just_closed_think: bool = False
     think_done: bool = False
     prompt_closed_think: bool = False
+    output_start: int = 0
 
     # Multi-token BPE rolling prefix match state + Stage-2 deterministic force-close tracking:
     open_matched: int = 0
@@ -362,6 +366,7 @@ class RequestState:
         self.think_exit_force_pos = 0
         self.last_think_exit_full_force = False
         self.last_think_exit_target_pos = -1
+        self.output_start = 0
 
         if not r.known:
             self.in_think = False
@@ -446,6 +451,7 @@ class RequestState:
                     )
                     if closed:
                         self.think_done = True
+                        self.output_start = len(self.output_token_ids)
                         self.open_matched = 0
                         self.open_hist.clear()
                         self.think_exit_force_pos = 0
@@ -458,6 +464,7 @@ class RequestState:
                 if closed:
                     self.in_think = False
                     self.think_done = True
+                    self.output_start = len(self.output_token_ids)
                     self.think_exit_force_pos = 0
                     if idx + 1 == len(new_token_ids):
                         self.just_closed_think = True
@@ -587,6 +594,7 @@ class ControlVectorRegistry:
         device: torch.device | str = "cpu",
         default_reasoning: ReasoningConfig | None = None,
         sync_file: str | Path | None = None,
+        fence_vocab: CastFenceVocab | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self.n_embd = n_embd
@@ -597,6 +605,7 @@ class ControlVectorRegistry:
         self.max_seq_slots = max(1, max_seq_slots)
         self.device = torch.device(device)
         self.default_reasoning = default_reasoning or ReasoningConfig()
+        self.fence_vocab: CastFenceVocab | None = fence_vocab
 
         env_sync = os.environ.get("VLLM_CAST_V3_SYNC_FILE", "").strip()
         resolved_sync = sync_file if sync_file is not None else (env_sync or None)
@@ -627,6 +636,18 @@ class ControlVectorRegistry:
 
         # Trace ring buffer for diagnostics / RADIANCE_CAST_TRACE=1
         self.trace_events: list[dict[str, Any]] = []
+
+    def set_fence_vocab(self, fence_vocab: CastFenceVocab | None) -> None:
+        """Attach or replace the pre-scanned Guard 2 `CastFenceVocab`."""
+        with self._lock:
+            self.fence_vocab = fence_vocab
+
+    def set_fence_vocab_from_tokenizer(self, tokenizer: Any) -> CastFenceVocab | None:
+        """Pre-scan `tokenizer` once for Guard 2 (`cast.suspend_in_code_fences`)."""
+        vocab = cast_build_fence_vocab(tokenizer)
+        with self._lock:
+            self.fence_vocab = vocab
+        return vocab
 
     # ------------------------------------------------------------------ slot management
 
@@ -1077,6 +1098,8 @@ class ControlVectorRegistry:
                         "router_streams": c.router_streams,
                         "router_full_stream": c.router_full_stream,
                         "per_token_route": c.per_token_route,
+                        "suppress_steer_on_tools": c.suppress_steer_on_tools,
+                        "suspend_in_code_fences": c.suspend_in_code_fences,
                         "has_ood": c.has_ood,
                         "ood_rank": c.ood_raw_rank,
                         "ood_max_dist": c.ood_max_dist,
@@ -1246,6 +1269,8 @@ class ControlVectorRegistry:
         reasoning: ReasoningConfig | None = None,
         max_tokens: int = 0,
         reasoning_effort: str = "",
+        cast_suppress_steer: bool = False,
+        cast_continued_text: str = "",
     ) -> RequestState:
         """Allocate an isolated sequence slot (`card`) and reset all per-slot state."""
         with self._lock:
@@ -1282,6 +1307,8 @@ class ControlVectorRegistry:
                 reasoning=reasoning or self.default_reasoning,
                 req_max_tokens=max(0, int(max_tokens or 0)),
                 reasoning_effort=str(reasoning_effort or "").strip().lower(),
+                cast_suppress_steer=bool(cast_suppress_steer),
+                cast_continued_text=str(cast_continued_text or ""),
             )
             self._reqs[req_id] = st
             return st
@@ -1345,6 +1372,8 @@ class ControlVectorRegistry:
         req_ids: list[str],
         query_start_loc: list[int],
         positions: torch.Tensor | list[int],
+        *,
+        draft_token_ids: dict[str, list[int]] | None = None,
     ) -> BatchControlPlan:
         """Build per-token `cast_on_rows` and per-pass projection/conditional masks.
 
@@ -1460,6 +1489,7 @@ class ControlVectorRegistry:
                     cast_on_list is not None
                     and cast_cfg is not None
                     and st.spec.use_cast
+                    and not (st.cast_suppress_steer and cast_cfg.suppress_steer_on_tools)
                     and st.spec.cast_slot_name == active_cast_name
                     and prompt_len > 0
                     and 0 <= st.card < self.max_seq_slots
@@ -1470,6 +1500,35 @@ class ControlVectorRegistry:
                         if cast_cfg.post_tool_token in st.prompt_token_ids[scan_start:]:
                             is_post_tool = True
                     post_tool_bit = 0x20 if is_post_tool else 0
+
+                    # Guard 2: opt-in CommonMark §4.5 code-fence & <tool_call> OUTPUT suspension
+                    use_fence_guard = bool(
+                        cast_cfg.suspend_in_code_fences
+                        and self.fence_vocab is not None
+                        and not st.in_think
+                    )
+                    initial_fence: CastFenceState | None = None
+                    committed_fence: CastFenceState | None = None
+                    replay_fence: CastFenceState | None = None
+                    replay_fed = st.output_start
+                    chain_fence: CastFenceState | None = None
+                    chain_fed = 0
+                    first_draft_k = -1
+                    req_drafts = draft_token_ids.get(rid) if draft_token_ids else None
+                    if use_fence_guard:
+                        assert self.fence_vocab is not None
+                        initial_fence = CastFenceState()
+                        if st.cast_continued_text:
+                            initial_fence.feed_text(
+                                st.cast_continued_text,
+                                self.fence_vocab.match_tool_open_text,
+                                self.fence_vocab.match_tool_close_text,
+                            )
+                        committed_fence = initial_fence.clone()
+                        for tok_out in st.output_token_ids[st.output_start :]:
+                            committed_fence.feed_token(int(tok_out), self.fence_vocab)
+                        replay_fence = initial_fence.clone()
+                        chain_fence = committed_fence.clone()
 
                     for k in range(b, min(end, n_tok)):
                         pos = pos_list[k]
@@ -1488,6 +1547,43 @@ class ControlVectorRegistry:
                                     min(1023, int(math.floor(cast_cfg.prefill_out_boost * 128.0 + 0.5))),
                                 )
                         elif not st.in_think:
+                            fence_suspended = False
+                            if use_fence_guard:
+                                assert self.fence_vocab is not None
+                                assert committed_fence is not None
+                                assert initial_fence is not None
+                                assert replay_fence is not None
+                                assert chain_fence is not None
+                                if pos == committed_last:
+                                    fence_suspended = committed_fence.suspended
+                                elif pos < committed_last:
+                                    upto = max(0, pos - prompt_len)
+                                    lim_oi = min(upto + 1, len(st.output_token_ids))
+                                    if lim_oi < replay_fed:
+                                        replay_fence = initial_fence.clone()
+                                        replay_fed = st.output_start
+                                    while replay_fed < lim_oi:
+                                        replay_fence.feed_token(
+                                            int(st.output_token_ids[replay_fed]), self.fence_vocab
+                                        )
+                                        replay_fed += 1
+                                    fence_suspended = replay_fence.suspended
+                                elif req_drafts:
+                                    if first_draft_k < 0:
+                                        first_draft_k = k
+                                    d_idx = k - first_draft_k
+                                    if 0 <= d_idx < len(req_drafts):
+                                        while chain_fed <= d_idx:
+                                            chain_fence.feed_token(
+                                                int(req_drafts[chain_fed]), self.fence_vocab
+                                            )
+                                            chain_fed += 1
+                                        fence_suspended = chain_fence.suspended
+                                    else:
+                                        fence_suspended = committed_fence.suspended
+                                else:
+                                    fence_suspended = committed_fence.suspended
+
                             if (
                                 cast_cfg.reroute_on_think_close
                                 and st.just_closed_think
@@ -1495,7 +1591,7 @@ class ControlVectorRegistry:
                             ):
                                 phase = PHASE_REROUTE_THINK_CLOSE
                             else:
-                                phase = PHASE_OUTPUT
+                                phase = PHASE_NONE if fence_suspended else PHASE_OUTPUT
                         else:
                             extra = max(0, pos - committed_last)
                             tb = st.think_body_tokens + extra
@@ -1517,8 +1613,10 @@ class ControlVectorRegistry:
                                     else PHASE_THINK_LATE
                                 )
 
-                        pt_bit = 0x10 if (cast_cfg.per_token_route and phase != 0) else 0
-                        tl_bit = post_tool_bit if phase != 0 else 0
+                        if phase == PHASE_NONE:
+                            continue
+                        pt_bit = 0x10 if cast_cfg.per_token_route else 0
+                        tl_bit = post_tool_bit
                         cast_on_list[k] = (
                             ((scale_q8 & 0x3FF) << 20)
                             | ((st.card & 0xFFF) << 8)

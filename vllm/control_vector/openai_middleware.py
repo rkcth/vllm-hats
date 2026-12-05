@@ -114,6 +114,75 @@ def extract_reasoning_effort_from_payload(payload: dict[str, Any]) -> str:
     return ""
 
 
+def detect_cast_suppress_steer(payload: dict[str, Any], path: str = "") -> bool:
+    """Detect whether Guard 1 should suppress CAST style routing/steering for this request.
+
+    Parity with Radiance Omni `core/server/oai.cpp` (`57e93e0a`): returns True when the
+    request carries tools/functions, tool/function conversation history, caller-supplied
+    grammars / structured JSON schemas / `json_object`, or targets `/infill`.
+    Embedded `auto_refusal` and Stage-2 `think_exit` remain active even when suppressed.
+    """
+    if path and path.rstrip("/").endswith("/infill"):
+        return True
+    if payload.get("tools") or payload.get("functions"):
+        return True
+
+    # Caller-supplied structured outputs / grammars / JSON schemas
+    rf = payload.get("response_format")
+    if isinstance(rf, dict):
+        rf_type = str(rf.get("type", "")).strip().lower()
+        if (
+            rf_type in ("json_object", "json_schema")
+            or bool(rf.get("json_schema"))
+            or bool(rf.get("schema"))
+        ):
+            return True
+    for key in (
+        "grammar",
+        "json_schema",
+        "guided_json",
+        "guided_regex",
+        "guided_choice",
+        "guided_grammar",
+        "structured_outputs",
+    ):
+        if payload.get(key):
+            return True
+
+    # Tool/function conversation history across Chat / Anthropic / Responses messages
+    msgs = payload.get("messages")
+    if isinstance(msgs, list):
+        for m in msgs:
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role", "")).strip().lower()
+            if role in ("tool", "function"):
+                return True
+            tc = m.get("tool_calls")
+            if isinstance(tc, list) and len(tc) > 0:
+                return True
+            fc = m.get("function_call")
+            if isinstance(fc, dict) and len(fc) > 0:
+                return True
+    return False
+
+
+def _extract_cast_continued_text(payload: dict[str, Any]) -> str:
+    """Extract assistant-prefill continuation text when `continue_final_message` is enabled."""
+    if not payload.get("continue_final_message"):
+        return ""
+    msgs = payload.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        return ""
+    last = msgs[-1]
+    if not isinstance(last, dict):
+        return ""
+    if str(last.get("role", "")).strip().lower() != "assistant":
+        return ""
+    content = last.get("content")
+    return content if isinstance(content, str) and content else ""
+
+
 def _parse_tune_dict(data: dict[str, Any]) -> CvecTune:
     mode_val = data.get("mode")
     mode = CvecMode(mode_val) if mode_val is not None else None
@@ -473,7 +542,7 @@ class ControlVectorOpenAIMiddleware:
                 payload["vllm_xargs"] = xargs
                 payload_mutated = True
 
-            # --- 3. Propagate reasoning_effort into vllm_xargs for think_exit_by_effort ---
+            # --- 3. Propagate reasoning_effort & Runtime Guards 1/2 metadata into vllm_xargs ---
             reasoning_effort = extract_reasoning_effort_from_payload(payload)
             if reasoning_effort:
                 xargs = payload.get("vllm_xargs")
@@ -481,6 +550,25 @@ class ControlVectorOpenAIMiddleware:
                     xargs = {}
                 if xargs.get("reasoning_effort") != reasoning_effort:
                     xargs["reasoning_effort"] = reasoning_effort
+                    payload["vllm_xargs"] = xargs
+                    payload_mutated = True
+
+            if detect_cast_suppress_steer(payload, path=str(scope.get("path", ""))):
+                xargs = payload.get("vllm_xargs")
+                if not isinstance(xargs, dict):
+                    xargs = {}
+                if not xargs.get("cast_suppress_steer"):
+                    xargs["cast_suppress_steer"] = True
+                    payload["vllm_xargs"] = xargs
+                    payload_mutated = True
+
+            continued_text = _extract_cast_continued_text(payload)
+            if continued_text:
+                xargs = payload.get("vllm_xargs")
+                if not isinstance(xargs, dict):
+                    xargs = {}
+                if xargs.get("cast_continued_text") != continued_text:
+                    xargs["cast_continued_text"] = continued_text
                     payload["vllm_xargs"] = xargs
                     payload_mutated = True
 

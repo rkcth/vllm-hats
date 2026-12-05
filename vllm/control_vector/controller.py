@@ -298,6 +298,10 @@ class VLLMCastV3Controller:
             self.static_buffers.sync_weight_banks()
         self.refresh_think_exit()
 
+    def set_fence_vocab_from_tokenizer(self, tokenizer: Any) -> Any:
+        """Pre-scan `tokenizer` once for Guard 2 (`cast.suspend_in_code_fences`)."""
+        return self.registry.set_fence_vocab_from_tokenizer(tokenizer)
+
     def attach_model(
         self,
         model: nn.Module,
@@ -421,6 +425,8 @@ class VLLMCastV3Controller:
             selector = extract_control_vector_selector(sp)
             max_tokens = int(getattr(sp, "max_tokens", 0) or 0) if sp is not None else 0
             reasoning_effort = extract_reasoning_effort(sp)
+            cast_suppress_steer = extract_cast_suppress_steer(sp)
+            cast_continued_text = extract_cast_continued_text(sp)
             prompt_ids = list(
                 getattr(req_data, "prompt_token_ids", None)
                 or getattr(req_data, "prefill_token_ids", None)
@@ -434,6 +440,8 @@ class VLLMCastV3Controller:
                         prompt_ids,
                         max_tokens=max_tokens,
                         reasoning_effort=reasoning_effort,
+                        cast_suppress_steer=cast_suppress_steer,
+                        cast_continued_text=cast_continued_text,
                     )
                 else:
                     # Register with off spec so mixed batches know req_id is unsteered
@@ -443,6 +451,8 @@ class VLLMCastV3Controller:
                         prompt_ids,
                         max_tokens=max_tokens,
                         reasoning_effort=reasoning_effort,
+                        cast_suppress_steer=cast_suppress_steer,
+                        cast_continued_text=cast_continued_text,
                     )
             except (KeyError, ValueError, RuntimeError) as exc:
                 logger.warning(
@@ -458,6 +468,8 @@ class VLLMCastV3Controller:
                     prompt_ids,
                     max_tokens=max_tokens,
                     reasoning_effort=reasoning_effort,
+                    cast_suppress_steer=cast_suppress_steer,
+                    cast_continued_text=cast_continued_text,
                 )
 
     def on_v1_remove_request(self, req_id: str) -> None:
@@ -564,6 +576,37 @@ def extract_reasoning_effort(sampling_params: Any) -> str:
         re_val = extra.get("reasoning_effort")
         if isinstance(re_val, str) and re_val.strip():
             return re_val.strip().lower()
+    return ""
+
+
+def extract_cast_suppress_steer(sampling_params: Any) -> bool:
+    """Extract Guard 1 `cast_suppress_steer` flag from SamplingParams or structured/guided decoding."""
+    if sampling_params is None:
+        return False
+    if bool(getattr(sampling_params, "cast_suppress_steer", False)):
+        return True
+    if getattr(sampling_params, "structured_outputs", None) is not None:
+        return True
+    if getattr(sampling_params, "guided_decoding", None) is not None:
+        return True
+    extra = getattr(sampling_params, "extra_args", None)
+    if isinstance(extra, dict) and bool(extra.get("cast_suppress_steer", False)):
+        return True
+    return False
+
+
+def extract_cast_continued_text(sampling_params: Any) -> str:
+    """Extract optional Guard 2 assistant-prefill continuation text from SamplingParams."""
+    if sampling_params is None:
+        return ""
+    direct = getattr(sampling_params, "cast_continued_text", None)
+    if isinstance(direct, str) and direct:
+        return direct
+    extra = getattr(sampling_params, "extra_args", None)
+    if isinstance(extra, dict):
+        val = extra.get("cast_continued_text")
+        if isinstance(val, str) and val:
+            return val
     return ""
 
 

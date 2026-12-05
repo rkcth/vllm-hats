@@ -17,6 +17,11 @@ from .cuda_graph_runtime import (
     apply_static_layer,
     register_static_buffers,
 )
+from .fence_guard import (
+    CastFenceState,
+    CastFenceVocab,
+    cast_build_fence_vocab,
+)
 from .gguf_reader import GGML_TYPE_F16, GGML_TYPE_F32, GgufFile, GgufTensorInfo, write_gguf_f32
 from .hats_reader import HATS_MAGIC, HatsFile, is_hats_bytes, is_hats_file, write_hats_f32
 from .loader import (
@@ -50,6 +55,7 @@ from .openai_middleware import (
     attach_control_vector_api,
     create_control_vector_router,
     create_endpoint_plugin,
+    detect_cast_suppress_steer,
     extract_reasoning_effort_from_payload,
     parse_control_vector_header,
 )
@@ -139,6 +145,8 @@ from .controller import (
     ModelControlVectorHooks,
     VLLMCastV3Controller,
     attach_to_model,
+    extract_cast_continued_text,
+    extract_cast_suppress_steer,
     find_decoder_layers,
     get_global_controller,
     patch_vllm_v1_runner,
@@ -154,6 +162,8 @@ __all__ = [
     "COND_PHASE_UNCOND",
     "CONTROL_VECTOR_HEADER",
     "CastBundle",
+    "CastFenceState",
+    "CastFenceVocab",
     "CastThinkExitConfig",
     "CastTokenGateConfig",
     "CastV3EndpointPlugin",
@@ -214,6 +224,7 @@ __all__ = [
     "apply_static_layer",
     "attach_control_vector_api",
     "attach_to_model",
+    "cast_build_fence_vocab",
     "cast_pid_commit_rows",
     "cast_resolve_think_sequences",
     "cast_think_exit_advance_force_pos",
@@ -225,6 +236,9 @@ __all__ = [
     "control_vector_name_ok",
     "create_control_vector_router",
     "create_endpoint_plugin",
+    "detect_cast_suppress_steer",
+    "extract_cast_continued_text",
+    "extract_cast_suppress_steer",
     "extract_reasoning_effort_from_payload",
     "find_decoder_layers",
     "get_global_controller",

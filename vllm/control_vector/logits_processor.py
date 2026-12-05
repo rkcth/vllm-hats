@@ -529,17 +529,24 @@ class ThinkExitLogitsProcessor:
             if eff_cfg.pid_gate_index >= 0 and self.registry is not None:
                 cast_name = st.spec.cast_slot_name
                 entry = self.registry.get(cast_name)
+                guard1_suppressed = bool(
+                    st.cast_suppress_steer
+                    and entry is not None
+                    and entry.cv.cast is not None
+                    and entry.cv.cast.suppress_steer_on_tools
+                )
                 if entry is not None and entry.cv.cast is not None:
                     gates = entry.cv.cast.gates
                     if 0 <= eff_cfg.pid_gate_index < len(gates):
                         pid_u_max = float(gates[eff_cfg.pid_gate_index].u_max)
-                if cast_name in self.registry._cast_pid_last_u:
-                    lu = self.registry._cast_pid_last_u[cast_name]
-                    if 0 <= st.card < lu.shape[0] and 0 <= eff_cfg.pid_gate_index < lu.shape[1]:
-                        pid_u = float(lu[st.card, eff_cfg.pid_gate_index].item())
-                if pid_u == 0.0 and st.last_pid_u is not None and st.last_pid_u.numel() > 0:
-                    if 0 <= eff_cfg.pid_gate_index < st.last_pid_u.shape[-1]:
-                        pid_u = float(st.last_pid_u[-1, eff_cfg.pid_gate_index].item())
+                if not guard1_suppressed:
+                    if cast_name in self.registry._cast_pid_last_u:
+                        lu = self.registry._cast_pid_last_u[cast_name]
+                        if 0 <= st.card < lu.shape[0] and 0 <= eff_cfg.pid_gate_index < lu.shape[1]:
+                            pid_u = float(lu[st.card, eff_cfg.pid_gate_index].item())
+                    if pid_u == 0.0 and st.last_pid_u is not None and st.last_pid_u.numel() > 0:
+                        if 0 <= eff_cfg.pid_gate_index < st.last_pid_u.shape[-1]:
+                            pid_u = float(st.last_pid_u[-1, eff_cfg.pid_gate_index].item())
             modified, full_force, target_pos = cast_think_exit_step(
                 row_logits,
                 step_cfg,

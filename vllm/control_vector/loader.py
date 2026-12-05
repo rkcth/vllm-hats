@@ -10,6 +10,7 @@ Rank-R OOD abstention, steering geometries, and Commit-Only Leaky-PID gates).
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 from dataclasses import dataclass, field
@@ -40,6 +41,7 @@ INJECT_CLAMPED_NORM_PRESERVING = 2
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _RESERVED_NAMES = frozenset({"true", "false", "on", "off"})
+logger = logging.getLogger(__name__)
 
 
 class CvecMode(str, Enum):
@@ -245,6 +247,8 @@ class CastBundle:
     prefill_out_boost: float = 1.0
     reroute_on_think_close: bool = False
     per_token_route: bool = False
+    suppress_steer_on_tools: bool = False
+    suspend_in_code_fences: bool = False
     min_margin: float = 0.0
     soft_margin: float = 0.0
     top2_min_score: float = 0.0
@@ -556,6 +560,11 @@ def _compute_salt(cv: ControlVector) -> int:
         h = _fnv1a_bytes(meta, h)
         if c.router_full_stream:
             h = _fnv1a_bytes(f"rfs:{c.router_streams}".encode("utf-8"), h)
+        if c.suppress_steer_on_tools or c.suspend_in_code_fences:
+            gf_bits = (1 if c.suppress_steer_on_tools else 0) | (
+                2 if c.suspend_in_code_fences else 0
+            )
+            h = _fnv1a_bytes(bytes([gf_bits]), h)
         if c.ood_basis is not None:
             h = _fnv1a_bytes(c.ood_basis.cpu().numpy().tobytes(), h)
         if c.gate_w is not None:
@@ -1356,6 +1365,27 @@ def _load_cast(
 
     think_exit = _finalize_think_exit(think_exit, base_pid_full_set)
 
+    raw_suppress_tools = cj.get("suppress_steer_on_tools", False)
+    if not isinstance(raw_suppress_tools, bool):
+        raise ValueError(
+            f"control vector {lbl}: cast.suppress_steer_on_tools must be a boolean"
+        )
+    raw_suspend_fences = cj.get("suspend_in_code_fences", False)
+    if not isinstance(raw_suspend_fences, bool):
+        raise ValueError(
+            f"control vector {lbl}: cast.suspend_in_code_fences must be a boolean"
+        )
+    post_tool_token = int(cj.get("post_tool_token", -1))
+    if post_tool_token >= 0 and raw_suppress_tools:
+        logger.warning(
+            "control vector %s: cast.post_tool_token (%d) is configured while "
+            "cast.suppress_steer_on_tools is true (Guard 1 suppresses CAST routing on "
+            "tool-history turns); set cast.suppress_steer_on_tools=false to enable "
+            "post_tool_token rerouting",
+            lbl,
+            post_tool_token,
+        )
+
     bundle = CastBundle(
         router_layer=rl,
         n_routes=R,
@@ -1372,6 +1402,8 @@ def _load_cast(
         prefill_out_boost=prefill_out_boost,
         reroute_on_think_close=bool(cj.get("reroute_on_think_close", False)),
         per_token_route=bool(cj.get("per_token_route", False)),
+        suppress_steer_on_tools=raw_suppress_tools,
+        suspend_in_code_fences=raw_suspend_fences,
         min_margin=min_margin,
         soft_margin=soft_margin,
         top2_min_score=top2_min_score,
@@ -1394,7 +1426,7 @@ def _load_cast(
         ood_whiten_mode=ood_whiten_mode,
         ttc_route_n=ttc_route_n_tuple,
         ttc_route_mode=ttc_route_mode_tuple,
-        post_tool_token=int(cj.get("post_tool_token", -1)),
+        post_tool_token=post_tool_token,
         gates=gates,
         gate_w=gate_w_t,
         think_exit=think_exit,
